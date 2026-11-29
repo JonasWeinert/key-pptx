@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Animations", "Timing"],
             None,
             "{index? (else selected shapes), start?: onClick|withPrevious|afterPrevious, duration?: ms, delay?: ms, repeat?: n, rewind?: bool, trigger?: shape id | null}",
-            has_slide,
+            has_animated_selection,
             timing
         ),
         cmd!(
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Animations", "Animation"],
             None,
             "{option?, textBuild?: asOne|byParagraph|byWord|byLetter, path?: [[x,y],…] or OOXML string, closed?: bool, index?}",
-            has_slide,
+            has_animated_selection,
             options
         ),
         cmd!("animation.clear", "Remove All Animations", [], None, "{index?: slide}", has_slide, clear),
@@ -365,6 +365,15 @@ fn move_anim(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     ok()
+}
+
+/// Timing and Effect Options without `index` change the selected shapes' animations: offered
+/// when a selected shape on the slide has one.
+fn has_animated_selection(s: &Session) -> std::result::Result<(), String> {
+    has_slide(s)?;
+    let Some(st) = s.active() else { return Err("no presentation open".into()) };
+    let animated = st.current_slide().is_some_and(|sl| sl.animations.iter().any(|a| st.selection.shapes.contains(&a.shape)));
+    if animated { Ok(()) } else { Err(super::NO_ANIMATION_SELECTED.into()) }
 }
 
 fn each_target(s: &mut Session, p: &Value, f: impl Fn(&mut Animation)) -> Result<Value> {
@@ -712,6 +721,28 @@ mod tests {
             assert!(r.is_err(), "animation.move accepted index {bad_index}: {r:?}");
             assert_eq!(s.execute("animation.get", &json!({})).unwrap().as_array().unwrap().len(), 1);
         }
+    }
+
+    #[test]
+    fn timing_and_effect_options_are_offered_for_an_animated_selection() {
+        let enabled = |s: &Session, id: &str| crate::find_command(id).unwrap().info(s).enabled;
+        let mut s = Session::with_new();
+        let a = s.execute("shape.insert", &json!({"preset": "rect", "rect": [10.0, 10.0, 100.0, 100.0]})).unwrap()["id"].as_u64().unwrap();
+        let b = s.execute("shape.insert", &json!({"preset": "rect", "rect": [200.0, 10.0, 100.0, 100.0]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("edit.select", &json!({"ids": [a]})).unwrap();
+        for id in ["animation.timing", "animation.options"] {
+            assert!(!enabled(&s, id), "{id} with no animation");
+            assert!(s.execute(id, &json!({"duration": 100})).is_err());
+        }
+        s.execute("animation.add", &json!({"effect": "fade", "ids": [b]})).unwrap();
+        s.execute("edit.select", &json!({"ids": [a]})).unwrap();
+        assert!(!enabled(&s, "animation.timing"), "the selected shape isn't animated");
+        // The Animation Pane names the effect by index.
+        s.execute("animation.timing", &json!({"index": 0, "duration": 700})).unwrap();
+        s.execute("edit.select", &json!({"ids": [b]})).unwrap();
+        assert!(enabled(&s, "animation.timing") && enabled(&s, "animation.options"));
+        s.execute("animation.timing", &json!({"duration": 900})).unwrap();
+        assert_eq!(s.doc().unwrap().current_slide().unwrap().animations[0].duration_ms, 900);
     }
 
     fn path_of(s: &mut Session) -> Option<String> {
