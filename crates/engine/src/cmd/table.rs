@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Draw Table",
             ["Table Design", "Draw Borders"],
             None,
-            "{from: [x, y], to: [x, y] slide pt, id?: table (default: the one under `from`)} splits the cells the line crosses",
+            "{from: [x, y], to: [x, y] slide pt, id?: table (default: the one under `from`)} splits the cells the line crosses; off a table (no `id`), from and to are a box's corners and a one-cell table fills it",
             has_slide,
             draw_line
         ),
@@ -836,10 +836,28 @@ pub(crate) fn table_at(s: &Session, p: &Value, at: (f64, f64)) -> Option<(deckcr
     })
 }
 
+/// The smallest table the pencil draws on an empty part of the slide, each way (pt).
+const MIN_DRAWN_TABLE: f64 = 8.0;
+
+/// The pencil: a line on a table splits the cells it crosses; drawn off a table (PowerPoint's Draw
+/// Table on an empty area), `from` and `to` are a box's corners and a 1 × 1 table fills it, which
+/// the pencil can then split.
 fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
     let from = point_param(p, "from").ok_or_else(|| bad("table.drawLine", "missing `from`"))?;
     let to = point_param(p, "to").ok_or_else(|| bad("table.drawLine", "missing `to`"))?;
-    let (id, o) = table_at(s, p, from).ok_or_else(|| bad("table.drawLine", "no table there"))?;
+    let named = p.get("id").is_some_and(|v| !v.is_null());
+    let Some((id, o)) = table_at(s, p, from) else {
+        if named {
+            return Err(bad("table.drawLine", "no table there"));
+        }
+        let (x, y, w, h) = (from.0.min(to.0), from.1.min(to.1), (from.0 - to.0).abs(), (from.1 - to.1).abs());
+        if w < MIN_DRAWN_TABLE || h < MIN_DRAWN_TABLE {
+            return Err(bad("table.drawLine", "draw a box to make a table there"));
+        }
+        let table = Shape { xfrm: Some(deckcraft_geom::Xfrm::new(x, y, w, h)), kind: ShapeKind::Table(Table::new(1, 1, w, h)), ..Default::default() };
+        let id = super::insert::add_shape(s, "table.drawLine", table, true)?;
+        return Ok(json!({"id": id, "created": true}));
+    };
     let (a, b) = ((from.0 - o.0, from.1 - o.1), (to.0 - o.0, to.1 - o.1));
     with_table(s, &json!({"id": id.0}), "table.drawLine", move |t| {
         if crate::drawtable::draw_line(t, a, b) { Ok(()) } else { Err(bad("table.drawLine", "the line doesn't divide any cell")) }

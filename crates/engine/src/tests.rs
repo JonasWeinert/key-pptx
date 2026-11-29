@@ -6121,6 +6121,38 @@ fn split_cells_asks_for_a_plain_cell_and_splits_it() {
 }
 
 #[test]
+fn draw_table_off_a_table_draws_a_one_cell_table_the_pencil_then_splits() {
+    let mut s = session();
+    let shapes = |s: &Session| s.doc().unwrap().shapes().len();
+    let before = shapes(&s);
+    // Too small a box (or a click) on an empty area makes nothing.
+    assert!(s.execute("table.drawLine", &json!({"from": [400.0, 300.0], "to": [404.0, 360.0]})).is_err());
+    assert_eq!(shapes(&s), before);
+    // A box dragged corner to corner, either way round: a 1 × 1 table filling it, selected.
+    let r = s.execute("table.drawLine", &json!({"from": [500.0, 380.0], "to": [300.0, 260.0]})).unwrap();
+    assert_eq!(r["created"], true);
+    let id = deckcraft_model::ShapeId(r["id"].as_u64().unwrap() as u32);
+    let st = s.doc().unwrap();
+    assert_eq!(st.selection.shapes, vec![id]);
+    let x = st.shape(id).unwrap().xfrm.unwrap();
+    assert_eq!((x.x, x.y, x.w, x.h), (300.0, 260.0, 200.0, 120.0));
+    let t = table_of(&s, id);
+    assert_eq!((t.n_rows(), t.n_cols()), (1, 1));
+    assert!((t.width() - 200.0).abs() < 1e-6 && (t.height() - 120.0).abs() < 1e-6, "{t:?}");
+    // The pencil on it splits, as on any table.
+    s.execute("table.drawLine", &json!({"from": [400.0, 262.0], "to": [400.0, 385.0]})).unwrap();
+    assert_eq!(table_of(&s, id).n_cols(), 2);
+    assert_eq!(shapes(&s), before + 1);
+    // A named table that isn't there is still an error, never a new table.
+    assert!(s.execute("table.drawLine", &json!({"id": 999_999, "from": [10.0, 10.0], "to": [200.0, 200.0]})).is_err());
+    assert_eq!(shapes(&s), before + 1);
+    // One undo step each.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(shapes(&s), before);
+}
+
+#[test]
 fn table_cell_commands_reject_an_invalid_cell_and_name_the_registered_command() {
     let mut s = session();
     let id = table_at(&mut s, &[100.0, 100.0], json!([["a", "b"], ["c", "d"], ["e", "f"]]));
