@@ -20,7 +20,7 @@ mod links;
 mod picture;
 mod text_fields;
 
-use album::{photo_album, photo_album_edit};
+use album::{in_album, photo_album, photo_album_edit};
 pub use chart::chart_type;
 use chart::{chart, chart_data, chart_options, chart_type_cmd};
 use links::{action_button, hyperlink, shape_action};
@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Insert", "Images"],
             None,
             "{album?: id, pictures?: same as insert.photoAlbum, layout?, frame?, captions?, grayscale?, theme?} — omit pictures to reopen the dialog on the current album",
-            has_doc,
+            in_album,
             photo_album_edit
         ),
         cmd!("insert.table", "Table…", ["Insert", "Tables"], None, "{rows, cols, rect?}", has_slide, table),

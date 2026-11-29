@@ -523,6 +523,12 @@ fn album_name_run(doc: &deckcraft_model::Presentation, index: usize) -> Vec<u64>
 }
 
 /// The album under the selection, or the one named by `album`. Id 0 is a name-only run (no marker).
+/// Edit Photo Album is offered on a slide of a photo album (where it reopens that album).
+pub(super) fn in_album(s: &Session) -> std::result::Result<(), String> {
+    crate::cmd::has_doc(s)?;
+    album_target(s, &Value::Null).map(|_| ()).map_err(|_| crate::cmd::NOT_IN_ALBUM.into())
+}
+
 fn album_target(s: &Session, p: &Value) -> Result<(u32, Vec<u64>)> {
     let st = s.doc()?;
     if let Some(id) = album_id_param(p) {
@@ -533,12 +539,12 @@ fn album_target(s: &Session, p: &Value) -> Result<(u32, Vec<u64>)> {
         return Ok((id, ids));
     }
     let Some(slide) = st.doc.slides.get(st.selection.slide) else {
-        return Err(bad("insert.photoAlbumEdit", "this slide is not part of a photo album"));
+        return Err(bad("insert.photoAlbumEdit", crate::cmd::NOT_IN_ALBUM));
     };
     if let Some(mark) = slide.raw_ext.as_deref().and_then(parse_album_mark) {
         let ids = slides_with_album(&st.doc, mark.id);
         if ids.is_empty() {
-            return Err(bad("insert.photoAlbumEdit", "this slide is not part of a photo album"));
+            return Err(bad("insert.photoAlbumEdit", crate::cmd::NOT_IN_ALBUM));
         }
         return Ok((mark.id, ids));
     }
@@ -548,7 +554,7 @@ fn album_target(s: &Session, p: &Value) -> Result<(u32, Vec<u64>)> {
             return Ok((0, ids));
         }
     }
-    Err(bad("insert.photoAlbumEdit", "this slide is not part of a photo album"))
+    Err(bad("insert.photoAlbumEdit", crate::cmd::NOT_IN_ALBUM))
 }
 
 /// Whether a slide holds anything besides album items: shapes, notes, comments, a background, a
