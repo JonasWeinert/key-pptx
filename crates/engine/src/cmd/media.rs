@@ -30,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Video Format", "Adjust"],
             None,
             "{id?, ms?: frame time (default: current position)}",
-            has_doc,
+            has_video,
             poster_frame
         ),
         cmd!(noundo "media.gifPlay", "Play/Pause GIF", [], None, "{id?, play?: bool (default: toggle)} → {id, playing}", has_doc, gif_play),
@@ -54,6 +54,16 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<(ShapeId, MediaClip)> {
         1 => Ok(all.into_iter().next().ok_or_else(|| bad(cmd, "no media"))?),
         0 => Err(bad(cmd, "no audio or video on this slide")),
         _ => Err(bad(cmd, "select an audio or video, or pass `id`")),
+    }
+}
+
+/// Poster Frame is offered with a video selected (or the slide's only media a video): audio has
+/// no frames.
+fn has_video(s: &Session) -> std::result::Result<(), String> {
+    super::has_doc(s)?;
+    match target(s, &Value::Null, "media.posterFrame") {
+        Ok((_, m)) if m.video => Ok(()),
+        _ => Err(super::NOT_A_VIDEO.into()),
     }
 }
 
@@ -230,6 +240,8 @@ mod tests {
         assert_eq!(i["status"]["positionMs"], 250);
         assert_eq!(i["status"]["state"], "playing");
         assert!(s.execute("media.posterFrame", &json!({})).is_err(), "audio has no poster frame");
+        let state = crate::find_command("media.posterFrame").unwrap().info(&s);
+        assert_eq!((state.enabled, state.disabled_reason.as_deref()), (false, Some(crate::cmd::NOT_A_VIDEO)), "and isn't offered one");
     }
 
     #[test]
@@ -237,6 +249,7 @@ mod tests {
         let mut s = Session::with_new();
         let clip = include_bytes!("../../../media/tests/fixtures/clip-h264.mp4");
         s.execute("insert.video", &json!({"name": "clip.mp4", "data": base64_encode(clip)})).expect("insert");
+        assert!(crate::find_command("media.posterFrame").unwrap().info(&s).enabled, "a video has poster frames");
         let before = s.execute("media.info", &json!({})).expect("info");
         assert!(before["durationMs"].as_u64().is_some_and(|ms| ms > 0));
         let saved = s.execute("file.saveBytes", &json!({"format": "pptx"})).expect("save");
