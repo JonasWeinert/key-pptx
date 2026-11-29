@@ -10,7 +10,7 @@ use crate::{Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme", has_doc, document),
+        cmd!(query "document.inspect", "Inspect Presentation", [], None, "{} → slides with titles, layouts, shape counts; selection; size; theme; custom shows; Header & Footer for the current slide; the edited surface's placeholder kinds", has_doc, document),
         cmd!(query "slide.inspect", "Inspect Slide", [], None, "{index?} → the slide's shapes with ids, kinds, boxes, text, fills, animations, transition, notes (text, and notesBody with its formatting)", has_doc, slide),
         cmd!(query "slide.actions", "Inspect Slide Actions", [], None, "{index?} → {index, slideId, actions: [{owner, event, type, target, hyperlink}]}; lists shape click/hover actions and text-run links/hover actions (including table cells) without executing them", has_doc, actions),
         cmd!(query "shape.inspect", "Inspect Shape", [], None, "{id} → full shape JSON plus its effective box", has_doc, shape),
@@ -45,7 +45,45 @@ fn document(s: &mut Session, _p: &Value) -> Result<Value> {
         "media": d.media.iter().map(|x| json!({"id": x.id, "name": x.name, "type": x.content_type, "bytes": x.data.len()})).collect::<Vec<_>>(),
         "undo": st.history.undo.last().map(|e| e.label.clone()),
         "redo": st.history.redo.last().map(|e| e.label.clone()),
+        "customShows": d.custom_shows.iter().map(|c| json!({
+            "name": c.name,
+            "slides": c.slides.iter().filter_map(|id| d.slides.iter().position(|x| x.id == *id)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "headerFooter": header_footer(d, st.current_slide()),
+        "placeholders": st.shapes().iter().filter_map(|sh| sh.ph.as_ref().map(|p| p.kind.xml())).collect::<Vec<_>>(),
     }))
+}
+
+/// Header & Footer as the dialog shows it for `slide`: which footer placeholders the slide has,
+/// its footer's text, and its date's (an automatic date's format, or the fixed text); what the deck
+/// remembers (`header_footer`) where the slide says nothing.
+fn header_footer(d: &deckcraft_model::Presentation, slide: Option<&deckcraft_model::Slide>) -> Value {
+    use deckcraft_model::text::RunKind;
+    let hf = &d.header_footer;
+    let Some(sl) = slide else { return serde_json::to_value(hf).unwrap_or_default() };
+    let ph = |k: deckcraft_model::PhType| sl.shapes.iter().find(|x| x.ph_type() == Some(k));
+    let date = ph(deckcraft_model::PhType::Date);
+    let footer = ph(deckcraft_model::PhType::Footer);
+    let field = date.and_then(|x| x.text.as_ref()).and_then(|t| {
+        t.paragraphs.iter().flat_map(|p| &p.runs).find_map(|r| match &r.kind {
+            RunKind::Field { field } if field.starts_with("datetime") => Some(field.clone()),
+            _ => None,
+        })
+    });
+    let date_text = match (&field, date.and_then(|x| x.text.as_ref())) {
+        (None, Some(t)) if !t.is_empty() => t.text(),
+        (None, _) => hf.date_text.clone(),
+        (Some(_), _) => String::new(),
+    };
+    json!({
+        "date": date.is_some(),
+        "dateText": date_text,
+        "dateFormat": field.unwrap_or_else(|| hf.date_format.clone()),
+        "slideNumber": ph(deckcraft_model::PhType::SlideNum).is_some(),
+        "footer": footer.is_some(),
+        "footerText": footer.and_then(|x| x.text.as_ref()).map(|t| t.text()).filter(|t| !t.is_empty()).unwrap_or_else(|| hf.footer_text.clone()),
+        "hideOnTitle": hf.hide_on_title,
+    })
 }
 
 pub fn shape_summary(ctx: Option<&Ctx>, sh: &Shape, depth: usize) -> Value {
@@ -231,6 +269,25 @@ mod tests {
 
     fn link(action: Action) -> Hyperlink {
         Hyperlink { action, tooltip: String::new(), highlight_click: false, sound: None, stop_sound: false, zoom_return: None }
+    }
+
+    /// Dialogs start from what the deck has: its custom shows, the current slide's Header &
+    /// Footer, and the placeholders of the master or layout being edited.
+    #[test]
+    fn document_inspect_lists_custom_shows_header_footer_and_placeholders() {
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({})).unwrap();
+        s.execute("slide.new", &json!({})).unwrap();
+        s.execute("show.customShow", &json!({"name": "Short", "slides": [2, 0]})).unwrap();
+        s.execute("design.headerFooter", &json!({"footer": true, "footerText": "Confidential", "slideNumber": true, "date": false, "all": true})).unwrap();
+        let v = s.execute("document.inspect", &json!({})).unwrap();
+        assert_eq!(v["customShows"], json!([{"name": "Short", "slides": [2, 0]}]));
+        let hf = &v["headerFooter"];
+        assert_eq!((hf["footer"].as_bool(), hf["footerText"].as_str(), hf["slideNumber"].as_bool(), hf["date"].as_bool()), (Some(true), Some("Confidential"), Some(true), Some(false)), "{hf}");
+        s.execute("view.slideMaster", &json!({"master": 0})).unwrap();
+        let v = s.execute("document.inspect", &json!({})).unwrap();
+        let ph: Vec<&str> = v["placeholders"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(ph.contains(&"title") && ph.contains(&"ftr"), "{ph:?}");
     }
 
     #[test]
