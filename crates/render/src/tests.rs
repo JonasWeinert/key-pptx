@@ -1,7 +1,7 @@
 use super::{
     Ctx, Fields, Fill, Image, Opts, PathMorph, Point, RENDERER, Rect, Region, RenderOpts, Renderer, Rgba, ShapeState, SlideFields, TextMorph,
     crop_dest, dpi_for_scale, gif_frame, image_dpi, images, morph_path, morph_text, needs_filters, parse_path, pasteboard_region, place_slide,
-    place_slide_with, render_blend, render_shapes, render_slide, render_slide_drawn, slide_extent, text_transform,
+    place_slide_with, render_blend, render_morph, render_shapes, render_slide, render_slide_drawn, slide_extent, text_transform,
 };
 use deckcraft_model::chart::{ChartType, Trendline, TrendlineType};
 use deckcraft_model::style::ColorRef;
@@ -731,6 +731,33 @@ fn morph_text_ends_match_the_slides() {
     let mid = frame(0.5);
     let ink = (95..140).flat_map(|y| (0..480).map(move |x| (x, y))).filter(|&(x, y)| mid.pixel(x, y)[0] < 128).count();
     assert!(ink > 50, "ink {ink}");
+}
+
+/// Morph between slides that aren't neighbours (a show jumping from the first to the third):
+/// the box moves between where the two slides have it; the slide between plays no part.
+#[test]
+fn morph_frames_between_any_two_slides() {
+    let boxed = |id: u32, x: f64| Shape {
+        id: ShapeId(id),
+        name: "Box".into(),
+        xfrm: Some(Xfrm::new(x, 100.0, 120.0, 120.0)),
+        geom: Geom::preset("rect"),
+        fill: Some(deckcraft_model::Fill::solid(ColorRef::rgb(deckcraft_color::Rgba::rgb(200, 30, 30)))),
+        ..Default::default()
+    };
+    let mut p = deck_with(vec![boxed(1, 40.0)]);
+    for (id, x) in [(2, 400.0), (3, 700.0)] {
+        let mut s = (*p.slides[0]).clone();
+        s.shapes = vec![boxed(id, x)];
+        p.slides.push(std::sync::Arc::new(s));
+    }
+    let o = RenderOpts { scale: 0.5, ..Default::default() };
+    assert!(render_morph(&p, 0, 2, 1.0, &o).is_none(), "the end is the slide itself");
+    let mid = render_morph(&p, 0, 2, 0.5, &o).expect("a frame");
+    // Halfway from x 40 to 700 the box spans x 370–490 (185–245 px at half scale).
+    let red = |img: &Image, x: u32| img.pixel(x, 80)[0] > 150 && img.pixel(x, 80)[1] < 100;
+    assert!(red(&mid, 190), "the box is on its way at x 380");
+    assert!(!red(&mid, 30) && !red(&mid, 375), "not where the first or last slide has it");
 }
 
 /// A text box holding one run of `kind` (a field type, or plain text for `None`) saved as `saved`.

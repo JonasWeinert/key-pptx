@@ -73,28 +73,33 @@ pub fn render_transition(pres: &Presentation, index: usize, t: f64, opts: &Rende
     let prev = index.checked_sub(1).filter(|i| pres.slides.get(*i).is_some());
     if kind == "morph"
         && let Some(from) = prev
-        && let Some(a) = pres.slides.get(from)
+        && let Some(img) = render_morph(pres, from, index, t, opts)
     {
-        let tt = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
-        if tt < 1.0 {
-            let m = deckcraft_anim::morph_frame(pres, a, slide, tt, &|_| false);
-            let f = |id: ShapeId| ShapeState { opacity: m.opacity_of(id), ..Default::default() };
-            let o = RenderOpts { state: Some(&f), ..copy_opts(opts) };
-            let text: Vec<crate::TextMorph> =
-                m.text.iter().map(|x| crate::TextMorph { old: x.old, new: x.new, from: x.from, to: x.to, chars: x.chars, t: m.mix }).collect();
-            let paths: Vec<crate::PathMorph> = m
-                .paths
-                .iter()
-                .map(|x| crate::PathMorph { id: x.id, from: x.from.clone(), from_box: x.from_box, to_box: x.to_box, t: m.mix })
-                .collect();
-            return render_blend(pres, (from, index), m.mix, &m.shapes, &text, &paths, &o);
-        }
+        return img;
     }
     let new = render_slide(pres, index, opts);
     let old = prev.map(|i| render_slide(pres, i, opts));
     let parts = uses_slide_parts(kind, option).then(|| SlideParts::render(pres, prev, index, opts));
     let aspect = pres.slide_size.width / pres.slide_size.height.max(1.0);
     composite_transition(old.as_ref(), &new, parts.as_ref(), &transition_frame(kind, option, t, aspect))
+}
+
+/// A Morph frame from slide `from` to slide `to` at progress `t` (0..1), shape by shape as the show
+/// draws it, whichever slides they are (a show that jumps or goes back morphs between the two it
+/// shows); `None` at the end (`t` ≥ 1, the slide itself) or for a slide not in the deck.
+pub fn render_morph(pres: &Presentation, from: usize, to: usize, t: f64, opts: &RenderOpts) -> Option<Image> {
+    let (a, b) = (pres.slides.get(from)?, pres.slides.get(to)?);
+    let tt = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    if tt >= 1.0 {
+        return None;
+    }
+    let m = deckcraft_anim::morph_frame(pres, a, b, tt, &|_| false);
+    let f = |id: ShapeId| ShapeState { opacity: m.opacity_of(id), ..Default::default() };
+    let o = RenderOpts { state: Some(&f), ..copy_opts(opts) };
+    let text: Vec<crate::TextMorph> = m.text.iter().map(|x| crate::TextMorph { old: x.old, new: x.new, from: x.from, to: x.to, chars: x.chars, t: m.mix }).collect();
+    let paths: Vec<crate::PathMorph> =
+        m.paths.iter().map(|x| crate::PathMorph { id: x.id, from: x.from.clone(), from_box: x.from_box, to_box: x.to_box, t: m.mix }).collect();
+    Some(render_blend(pres, (from, to), m.mix, &m.shapes, &text, &paths, &o))
 }
 
 fn copy_opts<'a>(o: &RenderOpts<'a>) -> RenderOpts<'a> {
