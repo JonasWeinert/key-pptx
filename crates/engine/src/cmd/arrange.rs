@@ -39,7 +39,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("arrange.group", "Group", ["Arrange"], Some("Cmd+Alt+G"), "{ids?}", has_two, group),
         cmd!("arrange.ungroup", "Ungroup", ["Arrange"], Some("Cmd+Alt+Shift+G"), "{ids?}", has_selection, ungroup),
-        cmd!("arrange.regroup", "Regroup", ["Arrange"], Some("Cmd+Alt+J"), "{}", has_doc, regroup),
+        cmd!("arrange.regroup", "Regroup", ["Arrange"], Some("Cmd+Alt+J"), "{}", can_regroup, regroup),
         cmd!(
             "arrange.align",
             "Align",
@@ -402,19 +402,58 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-fn regroup(s: &mut Session, _p: &Value) -> Result<Value> {
-    // Regroup the most recently ungrouped objects (from the undo history).
-    let st = s.doc()?;
-    let last = st.history.undo.iter().rev().find(|e| e.label == "Ungroup").map(|e| e.selection.shapes.clone());
-    match last {
-        Some(prev_group) => {
-            // The ungroup's selection held the group id; its children are the current selection when nothing else changed.
-            let _ = prev_group;
-            let ids = s.doc()?.selection.shapes.clone();
-            if ids.len() >= 2 { s.execute("arrange.group", &json!({"ids": ids})) } else { Err(bad("arrange.regroup", "nothing to regroup")) }
-        }
-        None => Err(bad("arrange.regroup", "nothing to regroup")),
+const NOTHING_TO_REGROUP: &str = "nothing to regroup";
+
+/// What Regroup puts back together: the group the latest Ungroup on this slide took apart that a
+/// selected shape was in, with at least two of its objects still on the slide. The group's name
+/// and those objects.
+fn regroup_target(s: &Session) -> Option<(String, Vec<ShapeId>)> {
+    let st = s.active()?;
+    let now = super::current_shapes(&st.doc, &st.selection)?;
+    let selected = &st.selection.shapes;
+    if selected.is_empty() {
+        return None;
     }
+    let on_slide = |id: &ShapeId| now.iter().any(|x| x.id == *id);
+    for e in st.history.undo.iter().rev().filter(|e| e.label == "Ungroup") {
+        if e.selection.slide != st.selection.slide || e.selection.target != st.selection.target {
+            continue;
+        }
+        let Some(before) = super::current_shapes(&e.doc, &e.selection) else { continue };
+        for g in before {
+            let ShapeKind::Group { children, .. } = &g.kind else { continue };
+            if on_slide(&g.id) {
+                continue;
+            }
+            let back: Vec<ShapeId> = children.iter().map(|c| c.id).filter(on_slide).collect();
+            if back.len() >= 2 && back.iter().any(|id| selected.contains(id)) {
+                return Some((g.name.clone(), back));
+            }
+        }
+    }
+    None
+}
+
+fn can_regroup(s: &Session) -> std::result::Result<(), String> {
+    has_doc(s)?;
+    regroup_target(s).map(|_| ()).ok_or_else(|| NOTHING_TO_REGROUP.into())
+}
+
+/// Regroup (PowerPoint's): the objects an Ungroup freed, with one of them selected, become one
+/// group again under the old group's name, whatever was done to them since.
+fn regroup(s: &mut Session, _p: &Value) -> Result<Value> {
+    let (name, ids) = regroup_target(s).ok_or_else(|| bad("arrange.regroup", NOTHING_TO_REGROUP))?;
+    let r = s.execute("arrange.group", &json!({"ids": ids}))?;
+    let id = r.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).map(ShapeId);
+    if let Some(id) = id {
+        s.edit(|doc, sel| {
+            if let Some(g) = crate::shapes_mut(doc, sel).and_then(|list| list.iter_mut().find(|x| x.id == id)) {
+                g.name = name;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(r)
 }
 
 /// `to` of arrange.align and arrange.distribute: `Some(true)` for the slide, `Some(false)` for the

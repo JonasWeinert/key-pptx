@@ -977,6 +977,38 @@ fn group_ungroup_roundtrip_positions() {
     assert!((v["box"]["x"].as_f64().unwrap() - 310.0).abs() < 1e-6, "{v}");
 }
 
+/// Regroup is offered only with an object an Ungroup freed selected, and groups all of that
+/// group's objects still on the slide again under the old name, after other edits too.
+#[test]
+fn regroup_puts_an_ungrouped_group_back_together() {
+    let enabled = |s: &Session| find_command("arrange.regroup").unwrap().info(s).enabled;
+    let mut s = session();
+    s.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    let a = s.execute("shape.insert", &json!({"preset": "rect", "rect": [100, 100, 50, 50]})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.insert", &json!({"preset": "rect", "rect": [300, 200, 50, 50]})).unwrap()["id"].as_u64().unwrap();
+    let c = s.execute("shape.insert", &json!({"preset": "rect", "rect": [500, 200, 50, 50]})).unwrap()["id"].as_u64().unwrap();
+    let g = s.execute("arrange.group", &json!({"ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+    let name = s.execute("shape.inspect", &json!({"id": g})).unwrap()["name"].clone();
+    assert!(!enabled(&s), "nothing was ungrouped yet");
+    s.execute("arrange.ungroup", &json!({"ids": [g]})).unwrap();
+    s.execute("shape.move", &json!({"id": a, "dx": 10})).unwrap();
+    s.execute("edit.select", &json!({"ids": [c]})).unwrap();
+    assert!(!enabled(&s), "c was never in the group");
+    assert!(s.execute("arrange.regroup", &json!({})).is_err());
+    s.execute("edit.select", &json!({"ids": [b]})).unwrap();
+    assert!(enabled(&s));
+    let r = s.execute("arrange.regroup", &json!({})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    let v = s.execute("shape.inspect", &json!({"id": id})).unwrap();
+    assert_eq!(v["name"], name, "{v}");
+    let shapes = s.active().unwrap().shapes().iter().map(|x| u64::from(x.id.0)).collect::<Vec<_>>();
+    assert_eq!(shapes, vec![id, c], "a and b are in the group again, where b was");
+    assert!(!enabled(&s), "regrouped once");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.select", &json!({"ids": [a]})).unwrap();
+    assert!(enabled(&s), "one undo step: the freed objects are back on the slide");
+}
+
 /// Ungrouping a group inside another group frees its shapes into the outer group, in its place
 /// in the outer group's order, drawn where they were, and selects them. Before, arrange.ungroup
 /// looked only at the slide's top level: it answered `{ids: []}` and changed nothing.
