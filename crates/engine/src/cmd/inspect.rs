@@ -279,11 +279,16 @@ mod tests {
         s.execute("slide.new", &json!({})).unwrap();
         s.execute("slide.new", &json!({})).unwrap();
         s.execute("show.customShow", &json!({"name": "Short", "slides": [2, 0]})).unwrap();
-        s.execute("design.headerFooter", &json!({"footer": true, "footerText": "Confidential", "slideNumber": true, "date": false, "all": true})).unwrap();
+        s.execute("design.headerFooter", &json!({"footer": true, "footerText": "Confidential", "slideNumber": true, "date": false, "all": true}))
+            .unwrap();
         let v = s.execute("document.inspect", &json!({})).unwrap();
         assert_eq!(v["customShows"], json!([{"name": "Short", "slides": [2, 0]}]));
         let hf = &v["headerFooter"];
-        assert_eq!((hf["footer"].as_bool(), hf["footerText"].as_str(), hf["slideNumber"].as_bool(), hf["date"].as_bool()), (Some(true), Some("Confidential"), Some(true), Some(false)), "{hf}");
+        assert_eq!(
+            (hf["footer"].as_bool(), hf["footerText"].as_str(), hf["slideNumber"].as_bool(), hf["date"].as_bool()),
+            (Some(true), Some("Confidential"), Some(true), Some(false)),
+            "{hf}"
+        );
         s.execute("view.slideMaster", &json!({"master": 0})).unwrap();
         let v = s.execute("document.inspect", &json!({})).unwrap();
         let ph: Vec<&str> = v["placeholders"].as_array().unwrap().iter().filter_map(Value::as_str).collect();

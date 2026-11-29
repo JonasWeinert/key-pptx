@@ -225,7 +225,12 @@ pub(super) fn promote(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn demote(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "smartArt.demote";
     let i = node_index(s, p, CMD)?;
-    edit_diagram_at(s, p, CMD, |d| if demote_node(&mut d.nodes, i) { Ok((Value::Null, Some(i))) } else { Err(bad(CMD, "nothing above to demote under")) })
+    edit_diagram_at(
+        s,
+        p,
+        CMD,
+        |d| if demote_node(&mut d.nodes, i) { Ok((Value::Null, Some(i))) } else { Err(bad(CMD, "nothing above to demote under")) },
+    )
 }
 
 /// Convert to SmartArt: the selected text shape's paragraphs become the nodes of a new graphic in

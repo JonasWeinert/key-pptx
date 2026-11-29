@@ -261,12 +261,18 @@ fn add_outline_slides(p: &mut Presentation, slides: OutlineSlides) -> usize {
         let mut boxes = vec![];
         match title_at {
             Some(i) => s.shapes[i].text = Some(TextBody::from_text(&title)),
-            None => boxes.push((deckcraft_model::Xfrm::new(size.width * 0.07, size.height * 0.05, size.width * 0.86, size.height * 0.16), TextBody::from_text(&title), 1)),
+            None => boxes.push((
+                deckcraft_model::Xfrm::new(size.width * 0.07, size.height * 0.05, size.width * 0.86, size.height * 0.16),
+                TextBody::from_text(&title),
+                1,
+            )),
         }
         if !lines.paragraphs.is_empty() {
             match body_at {
                 Some(i) => s.shapes[i].text = Some(lines),
-                None => boxes.push((deckcraft_model::Xfrm::new(size.width * 0.07, size.height * 0.25, size.width * 0.86, size.height * 0.65), lines, 0)),
+                None => {
+                    boxes.push((deckcraft_model::Xfrm::new(size.width * 0.07, size.height * 0.25, size.width * 0.86, size.height * 0.65), lines, 0))
+                }
             }
         }
         for (rect, mut text, title) in boxes {

@@ -60,7 +60,8 @@ fn delete_layout_is_enabled_only_for_an_unused_layout() {
     let state = |s: &Session| crate::find_command("master.deleteLayout").map(|c| c.info(s)).map(|i| (i.enabled, i.disabled_reason)).unwrap();
     let mut s = Session::with_new();
     let used = s.doc().unwrap().doc.slides[0].layout;
-    let (mi, li) = s.doc().unwrap().doc.masters.iter().enumerate().find_map(|(m, x)| x.layouts.iter().position(|l| l.id == used).map(|l| (m, l))).unwrap();
+    let (mi, li) =
+        s.doc().unwrap().doc.masters.iter().enumerate().find_map(|(m, x)| x.layouts.iter().position(|l| l.id == used).map(|l| (m, l))).unwrap();
     s.execute("view.slideMaster", &json!({"master": mi, "layout": li})).unwrap();
     assert_eq!(state(&s), (false, Some(crate::cmd::LAYOUT_IN_USE.into())));
     assert!(s.execute("master.deleteLayout", &json!({})).is_err());

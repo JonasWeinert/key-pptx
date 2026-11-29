@@ -23,12 +23,12 @@ mod layout;
 mod nodes;
 mod paint;
 
+pub(crate) use edit::NO_NODE;
 use edit::{
-    add_node, change_colors, change_layout, change_style, demote, from_text, has_selected_node, nodes, promote, remove_node, set_nodes, set_picture, to_shapes,
-    to_text,
+    add_node, change_colors, change_layout, change_style, demote, from_text, has_selected_node, nodes, promote, remove_node, set_nodes, set_picture,
+    to_shapes, to_text,
 };
 pub use edit::{insert, selected};
-pub(crate) use edit::NO_NODE;
 pub use nodes::{add, demote_node, nodes_from_lines, normalize, promote_node, remove};
 pub use paint::{BRICK_CAMERA, is_3d, layout};
 #[cfg(test)]
@@ -213,8 +213,24 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selected_node,
             remove_node
         ),
-        cmd!("smartArt.promote", "Promote", ["Diagram Design", "Create Graphic"], None, "{id?, index? (default: the selected node)}", has_selected_node, promote),
-        cmd!("smartArt.demote", "Demote", ["Diagram Design", "Create Graphic"], None, "{id?, index? (default: the selected node)}", has_selected_node, demote),
+        cmd!(
+            "smartArt.promote",
+            "Promote",
+            ["Diagram Design", "Create Graphic"],
+            None,
+            "{id?, index? (default: the selected node)}",
+            has_selected_node,
+            promote
+        ),
+        cmd!(
+            "smartArt.demote",
+            "Demote",
+            ["Diagram Design", "Create Graphic"],
+            None,
+            "{id?, index? (default: the selected node)}",
+            has_selected_node,
+            demote
+        ),
         cmd!(
             "smartArt.layout",
             "Change Layout",

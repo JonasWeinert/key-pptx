@@ -96,7 +96,8 @@ pub fn render_morph(pres: &Presentation, from: usize, to: usize, t: f64, opts: &
     let m = deckcraft_anim::morph_frame(pres, a, b, tt, &|_| false);
     let f = |id: ShapeId| ShapeState { opacity: m.opacity_of(id), ..Default::default() };
     let o = RenderOpts { state: Some(&f), ..copy_opts(opts) };
-    let text: Vec<crate::TextMorph> = m.text.iter().map(|x| crate::TextMorph { old: x.old, new: x.new, from: x.from, to: x.to, chars: x.chars, t: m.mix }).collect();
+    let text: Vec<crate::TextMorph> =
+        m.text.iter().map(|x| crate::TextMorph { old: x.old, new: x.new, from: x.from, to: x.to, chars: x.chars, t: m.mix }).collect();
     let paths: Vec<crate::PathMorph> =
         m.paths.iter().map(|x| crate::PathMorph { id: x.id, from: x.from.clone(), from_box: x.from_box, to_box: x.to_box, t: m.mix }).collect();
     Some(render_blend(pres, (from, to), m.mix, &m.shapes, &text, &paths, &o))
