@@ -285,17 +285,37 @@ pub(super) fn rename_layout(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// Why the layout at `(mi, li)` can't be deleted: slides use it, or it is its master's only one.
+fn undeletable(doc: &deckcraft_model::Presentation, mi: usize, li: usize) -> Option<&'static str> {
+    let Some(m) = doc.masters.get(mi) else { return Some("no master") };
+    let Some(l) = m.layouts.get(li) else { return Some("no such layout") };
+    if doc.slides.iter().any(|x| x.layout == l.id) {
+        Some(crate::cmd::LAYOUT_IN_USE)
+    } else if m.layouts.len() <= 1 {
+        Some(crate::cmd::ONLY_LAYOUT)
+    } else {
+        None
+    }
+}
+
+/// Delete Layout is offered for the layout being edited (else the master's first) when no slide
+/// uses it and its master has another, as PowerPoint does.
+pub(super) fn can_delete_layout(s: &Session) -> std::result::Result<(), String> {
+    super::super::has_doc(s)?;
+    let (mi, li) = layout_target(s, &Value::Null, "master.deleteLayout").map_err(|e| e.to_string())?;
+    match undeletable(&s.doc().map_err(|e| e.to_string())?.doc, mi, li) {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
+    }
+}
+
 pub(super) fn delete_layout(s: &mut Session, p: &Value) -> Result<Value> {
     let (mi, li) = layout_target(s, p, "master.deleteLayout")?;
     s.edit(|doc, sel| {
-        let id = doc.masters.get(mi).and_then(|m| m.layouts.get(li)).map(|l| l.id).ok_or_else(|| bad("master.deleteLayout", "no such layout"))?;
-        if doc.slides.iter().any(|x| x.layout == id) {
-            return Err(bad("master.deleteLayout", "slides use this layout"));
+        if let Some(why) = undeletable(doc, mi, li) {
+            return Err(bad("master.deleteLayout", why));
         }
         let m = Arc::make_mut(doc.masters.get_mut(mi).ok_or_else(|| bad("master.deleteLayout", "no master"))?);
-        if m.layouts.len() <= 1 {
-            return Err(bad("master.deleteLayout", "a master needs at least one layout"));
-        }
         m.layouts.remove(li);
         sel.target = Target::Layout { master: mi, layout: li.min(m.layouts.len().saturating_sub(1)) };
         Ok(())

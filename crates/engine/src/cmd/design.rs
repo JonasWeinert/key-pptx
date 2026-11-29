@@ -23,7 +23,7 @@ mod slide_setup;
 
 use colors::{colors, effects, fonts, variant, variants};
 use master_view::{
-    close_master, delete_layout, handout_placeholders, handout_view, in_handout, in_notes_master, insert_layout, insert_placeholder, master_view,
+    can_delete_layout, close_master, delete_layout, handout_placeholders, handout_view, in_handout, in_notes_master, insert_layout, insert_placeholder, master_view,
     notes_placeholders, notes_view, placeholders, preserve, rename_layout,
 };
 pub use master_view::{handout_placeholder, notes_placeholder};
@@ -125,7 +125,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "view.closeMaster", "Close Master View", ["Slide Master", "Close"], None, "{}", has_doc, close_master),
         cmd!("master.insertLayout", "Insert Layout", ["Slide Master", "Edit Master"], None, "{name?}", has_doc, insert_layout),
         cmd!("master.renameLayout", "Rename Layout", ["Slide Master", "Edit Master"], None, "{name, master?, layout?}", has_doc, rename_layout),
-        cmd!("master.deleteLayout", "Delete Layout", ["Slide Master", "Edit Master"], None, "{master?, layout?}", has_doc, delete_layout),
+        cmd!("master.deleteLayout", "Delete Layout", ["Slide Master", "Edit Master"], None, "{master?, layout?}", can_delete_layout, delete_layout),
         cmd!(
             "master.insertPlaceholder",
             "Insert Placeholder",
