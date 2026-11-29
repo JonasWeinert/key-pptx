@@ -57,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Animations", "Advanced Animation"],
             Some("Alt+Shift+C"),
             "{sticky?: bool, id?}",
-            has_selection,
+            has_animated_first,
             painter_pick
         ),
         cmd!("animation.painterApply", "Apply Animation", [], Some("Alt+Shift+V"), "{ids?}", has_selection, painter_apply),
@@ -373,6 +373,15 @@ fn has_animated_selection(s: &Session) -> std::result::Result<(), String> {
     has_slide(s)?;
     let Some(st) = s.active() else { return Err("no presentation open".into()) };
     let animated = st.current_slide().is_some_and(|sl| sl.animations.iter().any(|a| st.selection.shapes.contains(&a.shape)));
+    if animated { Ok(()) } else { Err(super::NO_ANIMATION_SELECTED.into()) }
+}
+
+/// The Animation Painter copies the first selected shape's animations: offered when it has some.
+fn has_animated_first(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    let Some(st) = s.active() else { return Err("no presentation open".into()) };
+    let first = st.selection.shapes.first();
+    let animated = st.current_slide().is_some_and(|sl| sl.animations.iter().any(|a| Some(&a.shape) == first));
     if animated { Ok(()) } else { Err(super::NO_ANIMATION_SELECTED.into()) }
 }
 
@@ -730,6 +739,7 @@ mod tests {
         let a = s.execute("shape.insert", &json!({"preset": "rect", "rect": [10.0, 10.0, 100.0, 100.0]})).unwrap()["id"].as_u64().unwrap();
         let b = s.execute("shape.insert", &json!({"preset": "rect", "rect": [200.0, 10.0, 100.0, 100.0]})).unwrap()["id"].as_u64().unwrap();
         s.execute("edit.select", &json!({"ids": [a]})).unwrap();
+        assert!(!enabled(&s, "animation.painter"), "nothing to copy");
         for id in ["animation.timing", "animation.options"] {
             assert!(!enabled(&s, id), "{id} with no animation");
             assert!(s.execute(id, &json!({"duration": 100})).is_err());
@@ -740,7 +750,7 @@ mod tests {
         // The Animation Pane names the effect by index.
         s.execute("animation.timing", &json!({"index": 0, "duration": 700})).unwrap();
         s.execute("edit.select", &json!({"ids": [b]})).unwrap();
-        assert!(enabled(&s, "animation.timing") && enabled(&s, "animation.options"));
+        assert!(enabled(&s, "animation.timing") && enabled(&s, "animation.options") && enabled(&s, "animation.painter"));
         s.execute("animation.timing", &json!({"duration": 900})).unwrap();
         assert_eq!(s.doc().unwrap().current_slide().unwrap().animations[0].duration_ms, 900);
     }
