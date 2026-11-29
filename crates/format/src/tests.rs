@@ -522,6 +522,36 @@ fn outline_roundtrip() {
     assert!(o.contains("Intro\n\tPoint one\n\t\tSub point\nSecond"), "{o}");
 }
 
+/// Decks without a typed Title and Content layout (PptxGenJS, custom templates) still get the
+/// outline's slides: on the layout with a title and a body placeholder, else in text boxes.
+#[test]
+fn outline_slides_need_no_title_and_content_layout() {
+    let texts = |p: &Presentation| {
+        let sl = p.slides.last().expect("a slide");
+        sl.shapes.iter().filter_map(|sh| sh.text.as_ref().map(|t| (sh.ph_type(), t.text()))).filter(|(_, t)| !t.is_empty()).collect::<Vec<_>>()
+    };
+    let mut p = defaults::blank_presentation(defaults::WIDE, Default::default(), false);
+    for m in &mut p.masters {
+        for l in &mut Arc::make_mut(m).layouts {
+            l.kind = LayoutType::Custom;
+        }
+    }
+    assert_eq!(outline_to_slides(&mut p, "Intro\n\tPoint one\n\t\tSub point"), 1);
+    let t = texts(&p);
+    assert!(t.iter().any(|(k, x)| k.is_some_and(|k| k.is_title()) && x == "Intro"), "{t:?}");
+    assert!(t.iter().any(|(k, x)| k.is_some_and(|k| !k.is_title()) && x.contains("Point one")), "{t:?}");
+    // Layouts without placeholders: the title and the points in text boxes.
+    for m in &mut p.masters {
+        for l in &mut Arc::make_mut(m).layouts {
+            l.shapes.retain(|sh| sh.ph.is_none());
+        }
+    }
+    assert_eq!(outline_to_slides(&mut p, "Second\n\tMore"), 1);
+    let t = texts(&p);
+    assert_eq!(t.iter().map(|(_, x)| x.as_str()).collect::<Vec<_>>(), ["Second", "More"], "{t:?}");
+    assert!(p.slides.last().unwrap().shapes.iter().all(|sh| sh.text_box && sh.xfrm.is_some()));
+}
+
 #[test]
 fn outline_keeps_leading_dash_text() {
     let mut p = defaults::blank_presentation(defaults::WIDE, Default::default(), false);

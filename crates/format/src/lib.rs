@@ -15,7 +15,7 @@ mod golden_tests;
 use std::sync::Arc;
 
 use deckcraft_model::text::{Paragraph, TextBody};
-use deckcraft_model::{LayoutType, Presentation, ShapeKind, defaults};
+use deckcraft_model::{LayoutType, PhType, Presentation, ShapeKind, defaults};
 
 // The package itself (identity, manifest, member names, bounded reads) is shared.
 pub use craft_deckcraft_format::{Budget, EXTENSION, FormatError, LEGACY_MIMETYPE, MIMETYPE, Result, VERSION, sniff};
@@ -219,23 +219,75 @@ pub fn sane_slide_size(s: deckcraft_model::Size) -> deckcraft_model::Size {
 /// Slides read from an outline: each title with its body paragraphs (level 0–8, text).
 type OutlineSlides = Vec<(String, Vec<(u8, String)>)>;
 
-/// Append a Title and Content slide per outline entry; the number made.
+/// The layout outline slides use: the first master's Title and Content, else the layout (of any
+/// master) with the most of a title and a body placeholder, else the first one.
+fn outline_layout(p: &Presentation) -> Option<deckcraft_model::LayoutId> {
+    if let Some(l) = defaults::layout_of_kind(p, LayoutType::TitleAndContent) {
+        return Some(l);
+    }
+    let score = |l: &deckcraft_model::Layout| {
+        let kinds: Vec<PhType> = l.shapes.iter().filter_map(|sh| sh.ph.as_ref().map(|ph| ph.kind)).collect();
+        u8::from(kinds.iter().any(|k| k.is_title())) * 2 + u8::from(kinds.iter().any(|k| is_body(*k)))
+    };
+    let all = || p.masters.iter().flat_map(|m| m.layouts.iter());
+    // The first of the best (`max_by_key` keeps the last).
+    let best = all().map(score).max()?;
+    all().find(|l| score(l) == best).map(|l| l.id)
+}
+
+/// A placeholder outline text goes into below the title.
+fn is_body(k: PhType) -> bool {
+    matches!(k, PhType::Body | PhType::Obj | PhType::SubTitle)
+}
+
+/// Append a slide per outline entry (on [`outline_layout`]); the number made. The title and the
+/// bullets go into the layout's title and first body placeholder, or into text boxes where the
+/// layout has none.
 fn add_outline_slides(p: &mut Presentation, slides: OutlineSlides) -> usize {
-    let Some(lay) = defaults::layout_of_kind(p, LayoutType::TitleAndContent) else { return 0 };
+    let Some(lay) = outline_layout(p) else { return 0 };
+    let size = p.slide_size;
     let mut made = 0;
     for (title, body) in slides {
         // An exhausted id space makes no new slides: what fit is kept (#407).
         let Some(mut s) = defaults::new_slide(p, lay) else { break };
-        if let Some(t) = s.shapes.first_mut() {
-            t.text = Some(TextBody::from_text(&title));
+        let mut lines = TextBody::default();
+        for (level, line) in body {
+            let mut para = Paragraph::new(&line);
+            para.level = level.min(8);
+            lines.paragraphs.push(para);
         }
-        if let Some(b) = s.shapes.get_mut(1) {
-            for (level, line) in body {
-                let tb = b.text.get_or_insert_with(TextBody::default);
-                let mut para = Paragraph::new(&line);
-                para.level = level.min(8);
-                tb.paragraphs.push(para);
+        let title_at = s.shapes.iter().position(|sh| sh.ph.as_ref().is_some_and(|ph| ph.kind.is_title()));
+        let body_at = s.shapes.iter().position(|sh| sh.ph.as_ref().is_some_and(|ph| is_body(ph.kind)));
+        let mut boxes = vec![];
+        match title_at {
+            Some(i) => s.shapes[i].text = Some(TextBody::from_text(&title)),
+            None => boxes.push((deckcraft_model::Xfrm::new(size.width * 0.07, size.height * 0.05, size.width * 0.86, size.height * 0.16), TextBody::from_text(&title), 1)),
+        }
+        if !lines.paragraphs.is_empty() {
+            match body_at {
+                Some(i) => s.shapes[i].text = Some(lines),
+                None => boxes.push((deckcraft_model::Xfrm::new(size.width * 0.07, size.height * 0.25, size.width * 0.86, size.height * 0.65), lines, 0)),
             }
+        }
+        for (rect, mut text, title) in boxes {
+            let Some(id) = p.alloc_id() else { break };
+            text.body.wrap = Some(true);
+            if title == 1
+                && let Some(para) = text.paragraphs.first_mut()
+            {
+                for r in &mut para.runs {
+                    r.props.size = Some(32.0);
+                }
+            }
+            s.shapes.push(deckcraft_model::Shape {
+                id: deckcraft_model::ShapeId(id),
+                name: if title == 1 { "Title".into() } else { "Text".into() },
+                xfrm: Some(rect),
+                text_box: true,
+                text: Some(text),
+                geom: deckcraft_model::Geom::preset("rect"),
+                ..Default::default()
+            });
         }
         p.slides.push(Arc::new(s));
         made += 1;
