@@ -1,5 +1,5 @@
 use super::nodes::{add, demote_node, nodes_from_lines, normalize, promote_node, remove, sync_text};
-use super::paint::layout;
+use super::paint::{layout, layout_items};
 use super::{
     AutoFit, COLORS, Diagram, DiagramNode, EngineError, Geom, MAX_LEVEL, NO_ID_SPACE, Paragraph, Presentation, Result, STYLES, Session, Shape,
     ShapeId, ShapeKind, TextBody, Value, Xfrm, bad, bool_or, current_shapes, is_kind, json, shape_of, str_param, targets, xfrm_of,
@@ -50,23 +50,80 @@ fn regenerate(cmd: &str, doc: &mut Presentation, d: &Diagram, area: Xfrm) -> Res
     Ok(v)
 }
 
+/// The node the selection is on in graphic `g`: the paragraph being typed in one of its shapes,
+/// else the first node a selected shape of it shows.
+fn selected_node(st: &crate::DocState, g: &Shape) -> Option<usize> {
+    let (ShapeKind::Group { children, .. }, Some(d)) = (&g.kind, &g.diagram) else { return None };
+    if d.imported {
+        return None;
+    }
+    let map: Vec<Vec<usize>> = layout_items(d, Xfrm::new(0.0, 0.0, 100.0, 100.0)).into_iter().map(|(_, m)| m).collect();
+    let at = |id: ShapeId| children.iter().position(|c| c.id == id).and_then(|k| map.get(k)).filter(|m| !m.is_empty());
+    if let Some(t) = st.selection.text.as_ref().filter(|t| !t.notes)
+        && let Some(m) = at(t.shape)
+    {
+        return m.get(t.caret.0).or(m.first()).copied();
+    }
+    st.selection.shapes.iter().find_map(|id| at(*id)).and_then(|m| m.first().copied())
+}
+
+/// Promote, Demote, Remove Shape and Add Picture act on the selected node (a shape of a Diagram
+/// graphic, or text typed in one), as PowerPoint's do.
+pub(super) fn has_selected_node(s: &Session) -> std::result::Result<(), String> {
+    crate::cmd::has_selection(s)?;
+    let Some(st) = s.active() else { return Err("no presentation open".into()) };
+    let shapes = current_shapes(&st.doc, &st.selection).ok_or_else(|| "no slide".to_string())?;
+    st.selection.shapes.iter().find_map(|id| diagram_group(shapes, *id)).and_then(|g| selected_node(st, g)).map(|_| ()).ok_or_else(|| NO_NODE.into())
+}
+
+pub(crate) const NO_NODE: &str = "select a shape in the Diagram graphic";
+
+/// `index`, else the selected node of the graphic the command acts on.
+fn node_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
+    if p.get("index").is_some() {
+        return index(p, cmd);
+    }
+    let gid = target_group(s, p, cmd)?;
+    let st = s.doc()?;
+    let shapes = current_shapes(&st.doc, &st.selection).ok_or_else(|| bad(cmd, "no slide"))?;
+    deckcraft_model::find_shape(shapes, gid).and_then(|g| selected_node(st, g)).ok_or_else(|| bad(cmd, NO_NODE))
+}
+
 /// Read the diagram (with typed text synced), let `f` change it, and regenerate the group.
 fn edit_diagram<T>(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Diagram) -> Result<T>) -> Result<T> {
+    edit_diagram_at(s, p, cmd, |d| f(d).map(|v| (v, None)))
+}
+
+/// [`edit_diagram`], selecting the shape that shows the node `f` names afterwards (the graphic
+/// when it names none).
+fn edit_diagram_at<T>(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut Diagram) -> Result<(T, Option<usize>)>) -> Result<T> {
     let gid = target_group(s, p, cmd)?;
     s.edit(|doc, sel| {
         let g = current_shapes(doc, sel).and_then(|v| deckcraft_model::find_shape(v, gid)).cloned().ok_or_else(|| bad(cmd, "no such shape"))?;
         let (ShapeKind::Group { children, child }, Some(mut d)) = (g.kind, g.diagram) else { return Err(bad(cmd, "not a Diagram graphic")) };
         sync_text(&mut d, &children);
-        let out = f(&mut d)?;
+        let (out, node) = f(&mut d)?;
         normalize(&mut d.nodes);
         d.imported = false;
         let kids = regenerate(cmd, doc, &d, child)?;
+        // The shape showing the node, and its paragraph there when it isn't the shape's first.
+        let shows = node.and_then(|n| {
+            layout_items(&d, child).into_iter().enumerate().find_map(|(k, (_, m))| m.iter().position(|x| *x == n).map(|para| (k, para)))
+        });
+        let shows = shows.and_then(|(k, para)| kids.get(k).map(|sh| (sh.id, para)));
         let shapes = crate::shapes_mut(doc, sel).ok_or_else(|| bad(cmd, "no slide"))?;
         let sh = deckcraft_model::find_shape_mut(shapes, gid).ok_or_else(|| bad(cmd, "no such shape"))?;
         sh.kind = ShapeKind::Group { children: kids, child };
         sh.diagram = Some(d);
-        sel.shapes = vec![gid];
-        sel.text = None;
+        sel.shapes = vec![shows.map_or(gid, |(id, _)| id)];
+        sel.text = shows.filter(|(_, para)| *para > 0).map(|(shape, para)| crate::TextSel {
+            shape,
+            anchor: (para, 0),
+            caret: (para, 0),
+            cell: None,
+            notes: false,
+            line_end: None,
+        });
         Ok(out)
     })
 }
@@ -139,31 +196,36 @@ pub(super) fn set_nodes(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn add_node(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = p.get("index").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok());
+    const CMD: &str = "smartArt.addNode";
+    // Next to `index`, else the selected node, else after the last.
+    let i = match p.get("index") {
+        Some(_) => p.get("index").and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok()),
+        None => node_index(s, p, CMD).ok(),
+    };
     let pos = str_param(p, "position").unwrap_or("after").to_string();
     let text = str_param(p, "text").unwrap_or("").to_string();
-    edit_diagram(s, p, "smartArt.addNode", |d| {
+    edit_diagram_at(s, p, CMD, |d| {
         let at = add(&mut d.nodes, i, &pos, &text);
-        Ok(json!({"index": at}))
+        Ok((json!({"index": at}), Some(at)))
     })
 }
 
 pub(super) fn remove_node(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "smartArt.removeNode";
-    let i = index(p, CMD)?;
+    let i = node_index(s, p, CMD)?;
     edit_diagram(s, p, CMD, |d| if remove(&mut d.nodes, i) { Ok(Value::Null) } else { Err(bad(CMD, "no such node")) })
 }
 
 pub(super) fn promote(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "smartArt.promote";
-    let i = index(p, CMD)?;
-    edit_diagram(s, p, CMD, |d| if promote_node(&mut d.nodes, i) { Ok(Value::Null) } else { Err(bad(CMD, "already at the top level")) })
+    let i = node_index(s, p, CMD)?;
+    edit_diagram_at(s, p, CMD, |d| if promote_node(&mut d.nodes, i) { Ok((Value::Null, Some(i))) } else { Err(bad(CMD, "already at the top level")) })
 }
 
 pub(super) fn demote(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "smartArt.demote";
-    let i = index(p, CMD)?;
-    edit_diagram(s, p, CMD, |d| if demote_node(&mut d.nodes, i) { Ok(Value::Null) } else { Err(bad(CMD, "nothing above to demote under")) })
+    let i = node_index(s, p, CMD)?;
+    edit_diagram_at(s, p, CMD, |d| if demote_node(&mut d.nodes, i) { Ok((Value::Null, Some(i))) } else { Err(bad(CMD, "nothing above to demote under")) })
 }
 
 /// Convert to SmartArt: the selected text shape's paragraphs become the nodes of a new graphic in
@@ -321,7 +383,7 @@ fn selected_for(s: &Session, gid: ShapeId) -> Option<(ShapeId, Diagram)> {
 
 pub(super) fn set_picture(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "smartArt.picture";
-    let i = index(p, CMD)?;
+    let i = node_index(s, p, CMD)?;
     let media = if bool_or(p, "reset", false) {
         None
     } else {

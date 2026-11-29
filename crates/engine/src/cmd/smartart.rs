@@ -24,9 +24,11 @@ mod nodes;
 mod paint;
 
 use edit::{
-    add_node, change_colors, change_layout, change_style, demote, from_text, nodes, promote, remove_node, set_nodes, set_picture, to_shapes, to_text,
+    add_node, change_colors, change_layout, change_style, demote, from_text, has_selected_node, nodes, promote, remove_node, set_nodes, set_picture, to_shapes,
+    to_text,
 };
 pub use edit::{insert, selected};
+pub(crate) use edit::NO_NODE;
 pub use nodes::{add, demote_node, nodes_from_lines, normalize, promote_node, remove};
 pub use paint::{BRICK_CAMERA, is_3d, layout};
 #[cfg(test)]
@@ -198,7 +200,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Shape",
             ["Diagram Design", "Create Graphic"],
             None,
-            "{id?, index?, position?: after|before|below|above|assistant, text?} → {index} (default: after the last node)",
+            "{id?, index?, position?: after|before|below|above|assistant, text?} → {index} (default: next to the selected node, else after the last; the new node is selected)",
             has_selection,
             add_node
         ),
@@ -207,12 +209,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Shape",
             ["Diagram Design", "Create Graphic"],
             None,
-            "{id?, index} (its sub-points move up one level)",
-            has_selection,
+            "{id?, index?} (default: the selected node; its sub-points move up one level)",
+            has_selected_node,
             remove_node
         ),
-        cmd!("smartArt.promote", "Promote", ["Diagram Design", "Create Graphic"], None, "{id?, index}", has_selection, promote),
-        cmd!("smartArt.demote", "Demote", ["Diagram Design", "Create Graphic"], None, "{id?, index}", has_selection, demote),
+        cmd!("smartArt.promote", "Promote", ["Diagram Design", "Create Graphic"], None, "{id?, index? (default: the selected node)}", has_selected_node, promote),
+        cmd!("smartArt.demote", "Demote", ["Diagram Design", "Create Graphic"], None, "{id?, index? (default: the selected node)}", has_selected_node, demote),
         cmd!(
             "smartArt.layout",
             "Change Layout",
@@ -254,8 +256,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Picture in Diagram",
             ["Diagram Design", "Create Graphic"],
             None,
-            "{id?, index, data?: base64 | path?: string | reset?: bool} (the node's picture placeholder in picture layouts)",
-            has_selection,
+            "{id?, index? (default: the selected node), data?: base64 | path?: string | reset?: bool} (the node's picture placeholder in picture layouts)",
+            has_selected_node,
             set_picture
         ),
         cmd!(

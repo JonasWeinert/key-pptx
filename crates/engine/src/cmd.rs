@@ -138,6 +138,7 @@ pub fn names_its_target(reason: &str, params: &Value) -> bool {
     let keys: &[&str] = match reason {
         NOTHING_SELECTED | SELECT_TWO | merge::IN_GROUP | NOT_A_VIDEO => &["id", "ids"],
         NO_ANIMATION_SELECTED => &["index", "id", "ids"],
+        smartart::NO_NODE => &["index"],
         NO_NEXT_COMMENT | NO_PREVIOUS_COMMENT => &["slide", "index"],
         LAYOUT_IN_USE | ONLY_LAYOUT => &["master", "layout"],
         NOT_IN_ALBUM => &["album"],

@@ -4467,6 +4467,41 @@ fn table_borders_margins_and_cell_alignment() {
 }
 
 #[test]
+fn smartart_node_commands_act_on_the_selected_node() {
+    let mut s = session();
+    let r = s.execute("insert.smartArt", &json!({"kind": "verticalProcess", "items": ["Plan", "Build", "Ship"]})).unwrap();
+    let gid = deckcraft_model::ShapeId(r["id"].as_u64().unwrap() as u32);
+    let kids = |s: &Session| match s.doc().unwrap().shape(gid).map(|x| &x.kind) {
+        Some(deckcraft_model::ShapeKind::Group { children, .. }) => children.iter().filter(|c| c.text.is_some()).map(|c| c.id.0).collect::<Vec<_>>(),
+        _ => panic!("not a group"),
+    };
+    let levels = |s: &mut Session| {
+        let n = s.execute("smartArt.nodes", &json!({"id": gid.0})).unwrap();
+        n["nodes"].as_array().unwrap().iter().map(|x| (x["text"].as_str().unwrap().to_string(), x["level"].as_u64().unwrap())).collect::<Vec<_>>()
+    };
+    let enabled = |s: &Session, id: &str| find_command(id).unwrap().info(s).enabled;
+    // The whole graphic selected: no node to promote or demote.
+    assert!(!enabled(&s, "smartArt.demote"));
+    assert!(s.execute("smartArt.demote", &json!({})).is_err());
+    // Build's shape selected: Demote puts Build under Plan, and Build stays selected.
+    let build = kids(&s)[1];
+    s.execute("edit.select", &json!({"ids": [build]})).unwrap();
+    assert!(enabled(&s, "smartArt.demote"));
+    s.execute("smartArt.demote", &json!({})).unwrap();
+    assert_eq!(levels(&mut s), [("Plan".into(), 0), ("Build".into(), 1), ("Ship".into(), 0)]);
+    s.execute("smartArt.promote", &json!({})).unwrap();
+    assert_eq!(levels(&mut s), [("Plan".into(), 0), ("Build".into(), 0), ("Ship".into(), 0)]);
+    // Typing in Ship's shape: Add Shape goes after Ship and selects the new node; Remove removes it.
+    let ship = kids(&s)[2];
+    s.execute("text.edit", &json!({"id": ship, "end": true})).unwrap();
+    let r = s.execute("smartArt.addNode", &json!({"text": "Review"})).unwrap();
+    assert_eq!(r["index"], 3);
+    assert_eq!(s.doc().unwrap().selection.shapes, vec![deckcraft_model::ShapeId(kids(&s)[3])]);
+    s.execute("smartArt.removeNode", &json!({})).unwrap();
+    assert_eq!(levels(&mut s).len(), 3);
+}
+
+#[test]
 fn smartart_text_pane_edits_regenerate_the_diagram() {
     let mut s = session();
     let r = s.execute("insert.smartArt", &json!({"kind": "blockList", "items": ["Plan", "\tScope", "Build"]})).unwrap();
