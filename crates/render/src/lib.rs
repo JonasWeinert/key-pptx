@@ -50,7 +50,9 @@ use vello_cpu::{RenderContext, Resources, peniko};
 
 pub use deckcraft_anim::{transition_frame, transition_layers, uses_slide_parts};
 pub use extent::{Region, TILE, layout_extent, pasteboard_region, shape_extent, slide_extent};
-pub use images::{decode as decode_image, gif_frame};
+pub use images::{
+    cached_bytes as cached_picture_bytes, decode as decode_image, gif_frame, release_unused as release_unused_pictures, trim as trim_pictures,
+};
 pub use morph_path::PathMorph;
 pub use morph_text::TextMorph;
 pub use pattern::{is_fg as pattern_is_fg, presets as pattern_presets, tile as pattern_tile};

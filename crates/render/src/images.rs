@@ -1,8 +1,11 @@
 //! Decoded pictures shared by every render on this process, keyed by the media bytes' address and
-//! the requested size level and adjustments, so each picture is decoded once per size.
+//! the requested size level and adjustments, so each picture is decoded once per size: render
+//! threads that need a picture another one is decoding wait for it rather than decode their own
+//! copy. A host frees the pictures of closed documents ([`release_unused`]) and trims the cache
+//! when it idles ([`trim`]).
 
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
 
 use deckcraft_model::style::PictureAdjust;
 use vello_cpu::Pixmap;
@@ -26,9 +29,14 @@ struct Entry {
     stamp: u64,
 }
 
+/// (bytes address, size bucket, adjustments).
+type Key = (usize, u32, u64);
+
 #[derive(Default)]
 struct Cache {
-    map: HashMap<(usize, u32, u64), Entry>,
+    map: HashMap<Key, Entry>,
+    /// Pictures a thread is decoding now (others wait on [`DECODED`]).
+    decoding: HashSet<Key>,
     bytes: usize,
     clock: u64,
     /// Failed sources by address; each holds its bytes so the address can't be reused while it
@@ -76,6 +84,8 @@ impl Anim {
 }
 
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+/// Signalled whenever a decode in [`Cache::decoding`] ends.
+static DECODED: Condvar = Condvar::new();
 
 fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
     let mut g = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -136,6 +146,49 @@ fn decode_at(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
 }
 
 impl Cache {
+    /// Drops decoded pictures (least recently used first) until at most `keep` bytes are held.
+    fn trim_to(&mut self, keep: usize) {
+        while self.bytes > keep {
+            let Some(oldest) = self.map.iter().min_by_key(|(_, e)| e.stamp).map(|(k, _)| *k) else { break };
+            if let Some(e) = self.map.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(e.pm.width() as usize * e.pm.height() as usize * 4);
+            }
+        }
+    }
+
+    /// Drops everything kept for media no one else holds any more (only this cache keeps its
+    /// bytes alive): pictures, animations and failures of closed documents. The bytes decoded.
+    fn release_unused(&mut self) -> usize {
+        let mut refs: HashMap<usize, usize> = HashMap::new();
+        for k in self.map.keys() {
+            *refs.entry(k.0).or_default() += 1;
+        }
+        for k in self.anims.keys() {
+            *refs.entry(k.0).or_default() += 1;
+        }
+        for a in self.bad.keys() {
+            *refs.entry(*a).or_default() += 1;
+        }
+        let strong = |b: &Arc<Vec<u8>>| Arc::strong_count(b);
+        let unused = |addr: usize, b: &Arc<Vec<u8>>| refs.get(&addr).is_some_and(|n| strong(b) <= *n);
+        let gone: Vec<Key> = self.map.iter().filter(|(k, e)| unused(k.0, &e._bytes)).map(|(k, _)| *k).collect();
+        let before = self.bytes;
+        for k in gone {
+            if let Some(e) = self.map.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(e.pm.width() as usize * e.pm.height() as usize * 4);
+            }
+        }
+        self.anims.retain(|k, e| !unused(k.0, &e.0));
+        let bad: Vec<usize> = self.bad.iter().filter(|(a, b)| unused(**a, b)).map(|(a, _)| *a).collect();
+        for a in bad {
+            if let Some(b) = self.bad.remove(&a) {
+                self.bad_bytes = self.bad_bytes.saturating_sub(b.len());
+            }
+            self.bad_order.retain(|x| *x != a);
+        }
+        before - self.bytes
+    }
+
     /// Remember that `bytes` doesn't decode, within [`BAD_MAX`] and [`BAD_BUDGET`].
     fn mark_bad(&mut self, addr: usize, bytes: &Arc<Vec<u8>>) {
         if bytes.len() > BAD_BUDGET || self.bad.contains_key(&addr) {
@@ -328,16 +381,40 @@ pub fn decode_for(bytes: &Arc<Vec<u8>>, want: f64, adj: &PictureAdjust) -> Optio
     // Power-of-two size buckets so zooming doesn't re-decode every frame.
     let bucket = (want.max(16.0).log2().ceil() as u32).min(15);
     let key = (addr, bucket, adjust_key(adj));
-    if let Some(pm) = with(|c| {
-        c.clock += 1;
-        let clock = c.clock;
-        c.map.get_mut(&key).map(|e| {
-            e.stamp = clock;
-            e.pm.clone()
-        })
-    }) {
-        return Some(pm);
+    {
+        // The cached picture, else this thread's turn to decode it: while another thread decodes
+        // it, wait for that one (tiles of one slide render on several threads at once, and each
+        // decoding its own copy of a large picture or metafile left all the copies resident).
+        let mut g = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let c = g.get_or_insert_with(Cache::default);
+            if c.is_bad(addr, bytes) {
+                return None;
+            }
+            c.clock += 1;
+            let clock = c.clock;
+            if let Some(e) = c.map.get_mut(&key) {
+                e.stamp = clock;
+                return Some(e.pm.clone());
+            }
+            if !c.decoding.contains(&key) {
+                c.decoding.insert(key);
+                break;
+            }
+            g = DECODED.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
+    /// Ends this thread's decode of `key` however it ends, and wakes the threads waiting for it.
+    struct Turn(Key);
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            with(|c| c.decoding.remove(&self.0));
+            DECODED.notify_all();
+        }
+    }
+    let _turn = Turn(key);
+    #[cfg(test)]
+    tests::decoded(addr);
     let target = 1u32 << bucket;
     let Some(mut img) = decode_at(bytes, target) else {
         with(|c| c.mark_bad(addr, bytes));
@@ -365,6 +442,23 @@ pub fn decode_for(bytes: &Arc<Vec<u8>>, want: f64, adj: &PictureAdjust) -> Optio
         }
     });
     Some(pm)
+}
+
+/// Frees what the cache keeps for media no document holds any more (call after closing one);
+/// returns the decoded bytes freed.
+pub fn release_unused() -> usize {
+    with(Cache::release_unused)
+}
+
+/// Keeps at most `keep` bytes of decoded pictures, least recently used out first (a host trims
+/// when it has been idle; the next drawing decodes what it needs again).
+pub fn trim(keep: usize) {
+    with(|c| c.trim_to(keep));
+}
+
+/// The decoded bytes the cache holds.
+pub fn cached_bytes() -> usize {
+    with(|c| c.bytes)
 }
 
 /// Straight RGBA to a premultiplied pixmap.
@@ -545,6 +639,81 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    /// Decodes begun, by bytes address (every test's, so each test counts its own bytes).
+    static DECODES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    pub(super) fn decoded(addr: usize) {
+        DECODES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(addr);
+    }
+
+    fn decodes_of(bytes: &Arc<Vec<u8>>) -> usize {
+        let addr = Arc::as_ptr(bytes) as usize;
+        DECODES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|a| **a == addr).count()
+    }
+
+    #[test]
+    fn threads_needing_one_picture_at_once_decode_it_once() {
+        let png = Arc::new(grey_png(1500, 1000));
+        let adj = PictureAdjust::default();
+        let barrier = std::sync::Barrier::new(6);
+        let got: Vec<Arc<Pixmap>> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..6)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        decode_for(&png, 1500.0, &adj).expect("decodes")
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().expect("thread")).collect()
+        });
+        assert_eq!(decodes_of(&png), 1, "decoded once for six threads");
+        assert!(got.iter().all(|p| Arc::ptr_eq(p, &got[0])), "every thread has the one copy");
+        // A picture that doesn't decode fails for all of them, also once.
+        let bad = Arc::new(b"not a picture, again".to_vec());
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    barrier.wait();
+                    assert!(decode_for(&bad, 64.0, &adj).is_none());
+                });
+            }
+        });
+        assert_eq!(decodes_of(&bad), 1);
+    }
+
+    #[test]
+    fn closed_documents_pictures_are_released_and_the_cache_trims() {
+        let mut c = Cache::default();
+        let pm = || Arc::new(Pixmap::new(10, 10));
+        let open = Arc::new(vec![1u8; 8]);
+        let closed = Arc::new(vec![2u8; 8]);
+        let entry = |b: &Arc<Vec<u8>>, stamp| Entry { _bytes: b.clone(), pm: pm(), stamp };
+        for (i, b) in [&open, &closed].into_iter().enumerate() {
+            let addr = Arc::as_ptr(b) as usize;
+            c.map.insert((addr, 4, 0), entry(b, i as u64));
+            c.map.insert((addr, 5, 0), entry(b, i as u64 + 10));
+            c.bytes += 2 * 400;
+        }
+        c.mark_bad(Arc::as_ptr(&closed) as usize, &closed);
+        let closed_addr = Arc::as_ptr(&closed) as usize;
+        drop(closed);
+        // Only the cache holds `closed` now: its pictures and its failure go, `open`'s stay.
+        assert_eq!(c.release_unused(), 800);
+        assert_eq!(c.map.len(), 2);
+        assert!(c.map.keys().all(|k| k.0 == Arc::as_ptr(&open) as usize));
+        assert!(!c.bad.contains_key(&closed_addr) && c.bad_order.is_empty() && c.bad_bytes == 0);
+        assert_eq!(c.release_unused(), 0, "the open document's pictures stay");
+        // Trimming keeps the most recently used within the budget.
+        c.trim_to(400);
+        assert_eq!((c.map.len(), c.bytes), (1, 400));
+        assert!(c.map.contains_key(&(Arc::as_ptr(&open) as usize, 5, 0)));
+        c.trim_to(0);
+        assert!(c.map.is_empty() && c.bytes == 0);
+        assert_eq!(Arc::strong_count(&open), 1);
+    }
 
     fn grey_png(w: u32, h: u32) -> Vec<u8> {
         let img = image::GrayImage::from_pixel(w, h, image::Luma([90]));
