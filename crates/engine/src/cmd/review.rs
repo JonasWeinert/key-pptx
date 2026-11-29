@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Review", "Comments"],
             None,
             "{slide?, index?} → {slide, index, text}",
-            has_slide,
+            next_comment,
             |s, p| neighbour(s, p, true)
         ),
         cmd!(
@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Review", "Comments"],
             None,
             "{slide?, index?} → {slide, index, text}",
-            has_slide,
+            previous_comment,
             |s, p| neighbour(s, p, false)
         ),
         cmd!(query "review.accessibility", "Check Accessibility", ["Review", "Accessibility"], None, "{} → [{slide, shape, issue}]", has_doc, accessibility),
@@ -199,6 +199,34 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let i = usize_param(p, "slide").unwrap_or(st.selection.slide);
     Ok(serde_json::to_value(st.doc.slides.get(i).map(|x| x.comments.clone()).unwrap_or_default()).unwrap_or_default())
+}
+
+/// Next Comment without a thread to start from: a comment on the current slide or after it.
+fn next_comment(s: &Session) -> std::result::Result<(), String> {
+    comment_from(s, true)
+}
+
+/// Previous Comment without a thread to start from: a comment on a slide before the current one.
+fn previous_comment(s: &Session) -> std::result::Result<(), String> {
+    comment_from(s, false)
+}
+
+fn comment_from(s: &Session, forward: bool) -> std::result::Result<(), String> {
+    super::has_slide(s)?;
+    let Some(st) = s.active() else { return Err("no presentation open".into()) };
+    let cur = st.selection.slide;
+    let mut with = st.doc.slides.iter().enumerate().filter(|(_, sl)| !sl.comments.is_empty()).map(|(i, _)| i).peekable();
+    if with.peek().is_none() {
+        return Err("no comments".into());
+    }
+    let found = if forward { with.any(|i| i >= cur) } else { with.any(|i| i < cur) };
+    if found {
+        Ok(())
+    } else if forward {
+        Err(super::NO_NEXT_COMMENT.into())
+    } else {
+        Err(super::NO_PREVIOUS_COMMENT.into())
+    }
 }
 
 /// Flat `(slide, comment index)` list in deck order.
@@ -860,6 +888,29 @@ mod tests {
         s.execute("slide.go", &json!({"index": 0})).unwrap();
         let here = s.execute("comment.next", &json!({})).unwrap();
         assert_eq!(here["text"], "on first");
+    }
+
+    #[test]
+    fn previous_and_next_comment_are_enabled_only_when_they_have_somewhere_to_go() {
+        let enabled = |s: &Session, id: &str| crate::find_command(id).map(|c| c.info(s)).map(|i| (i.enabled, i.disabled_reason)).unwrap();
+        let mut s = Session::with_new();
+        assert_eq!(enabled(&s, "comment.next"), (false, Some("no comments".into())));
+        assert_eq!(enabled(&s, "comment.prev"), (false, Some("no comments".into())));
+        s.execute("shape.insert", &json!({"preset": "rect", "rect": [10.0, 10.0, 40.0, 40.0]})).unwrap();
+        s.execute("slide.new", &json!({})).unwrap();
+        s.execute("comment.add", &json!({"text": "on second"})).unwrap();
+        // On the slide with the comment: Next goes to it, Previous has nothing before it.
+        assert!(enabled(&s, "comment.next").0);
+        assert_eq!(enabled(&s, "comment.prev"), (false, Some(crate::cmd::NO_PREVIOUS_COMMENT.into())));
+        s.execute("slide.new", &json!({})).unwrap();
+        assert_eq!(enabled(&s, "comment.next"), (false, Some(crate::cmd::NO_NEXT_COMMENT.into())));
+        assert!(enabled(&s, "comment.prev").0);
+        // Every state that says enabled runs.
+        let back = s.execute("comment.prev", &json!({})).unwrap();
+        assert_eq!(back["slide"], 1);
+        s.execute("slide.go", &json!({"index": 0})).unwrap();
+        assert!(enabled(&s, "comment.next").0);
+        assert_eq!(s.execute("comment.next", &json!({})).unwrap()["slide"], 1);
     }
 
     #[test]

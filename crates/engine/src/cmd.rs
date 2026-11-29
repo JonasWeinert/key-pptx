@@ -120,6 +120,31 @@ pub const NOTHING_SELECTED: &str = "nothing selected";
 pub const SELECT_TWO: &str = "select two or more objects";
 pub const NO_TEXT_POINT: &str = "no text insertion point";
 pub const SELECT_TEXT_OR_SHAPE: &str = "select text or a shape";
+/// Why a command that acts on what is current has nothing to act on there: an `enabled` gives
+/// one of these about the defaults it sees (the current slide's comments, the layout being edited,
+/// the selected media or animated shapes), and a command told what to act on
+/// ([`names_its_target`]) runs and checks that itself.
+pub const NO_NEXT_COMMENT: &str = "no more comments";
+pub const NO_PREVIOUS_COMMENT: &str = "no earlier comments";
+pub const NO_ANIMATION_SELECTED: &str = "select an animated object";
+pub const NOT_A_VIDEO: &str = "select a video";
+pub const LAYOUT_IN_USE: &str = "slides use this layout";
+pub const ONLY_LAYOUT: &str = "a master needs at least one layout";
+pub const NOT_IN_ALBUM: &str = "this slide is not part of a photo album";
+
+/// Whether `params` tell the command what to act on instead of the current state `reason` (an
+/// `enabled` answer) was about.
+pub fn names_its_target(reason: &str, params: &Value) -> bool {
+    let keys: &[&str] = match reason {
+        NOTHING_SELECTED | SELECT_TWO | merge::IN_GROUP | NOT_A_VIDEO => &["id", "ids"],
+        NO_ANIMATION_SELECTED => &["index", "id", "ids"],
+        NO_NEXT_COMMENT | NO_PREVIOUS_COMMENT => &["slide", "index"],
+        LAYOUT_IN_USE | ONLY_LAYOUT => &["master", "layout"],
+        NOT_IN_ALBUM => &["album"],
+        _ => return false,
+    };
+    keys.iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()))
+}
 pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     if s.active().is_some_and(|d| !d.selection.shapes.is_empty()) { Ok(()) } else { Err(NOTHING_SELECTED.into()) }
