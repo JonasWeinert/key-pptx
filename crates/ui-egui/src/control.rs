@@ -204,7 +204,7 @@ pub fn handle(app: &mut SlideApp, ctx: &egui::Context, req: &ControlRequest) -> 
         }
         "ui.tool.select" => {
             let Some(name) = s("tool") else { return err("missing `tool`") };
-            match tool_kind(name, s("preset")) {
+            match deckcraft_engine::ToolKind::named(name, s("preset")) {
                 Some(k) => {
                     app.session.set_tool(k);
                     ok(json!({"tool": name}))
@@ -392,21 +392,6 @@ fn deckcraft_mcp_kind(k: &str) -> Option<deckcraft_engine::PointerKind> {
         "doubleclick" | "dblclick" => DoubleClick,
         "tripleclick" => TripleClick,
         "contextclick" | "rightclick" => ContextClick,
-        _ => return None,
-    })
-}
-
-pub fn tool_kind(name: &str, preset: Option<&str>) -> Option<deckcraft_engine::ToolKind> {
-    use deckcraft_engine::ToolKind;
-    Some(match name {
-        "select" | "selection" => ToolKind::Select,
-        "textBox" | "text" => ToolKind::TextBox,
-        "shape" => ToolKind::Shape { preset: preset.unwrap_or("rect").into() },
-        "pen" => ToolKind::Ink { mode: "pen".into(), color: deckcraft_color::Rgba::BLACK, width: 2.0 },
-        "highlighter" => ToolKind::Ink { mode: "highlighter".into(), color: deckcraft_color::Rgba::rgb(255, 230, 0), width: 10.0 },
-        "eraser" => ToolKind::Ink { mode: "eraser".into(), color: deckcraft_color::Rgba::BLACK, width: 2.0 },
-        other if deckcraft_geom::preset::info(other).is_some() => ToolKind::Shape { preset: other.into() },
-        other if deckcraft_engine::tools::is_freeform_tool(other) => ToolKind::Shape { preset: other.into() },
         _ => return None,
     })
 }

@@ -79,6 +79,25 @@ pub enum ToolKind {
     },
 }
 
+impl ToolKind {
+    /// A tool by the name the control channel, MCP and embedding hosts use: `select`, `textBox`,
+    /// `shape` (with `preset`, default `rect`), `pen`, `highlighter`, `eraser`, or a preset or
+    /// freeform tool's own name. `None` for a name that is none of these.
+    pub fn named(name: &str, preset: Option<&str>) -> Option<ToolKind> {
+        use deckcraft_color::Rgba;
+        Some(match name {
+            "select" | "selection" | "arrow" => ToolKind::Select,
+            "textBox" | "text" | "textbox" => ToolKind::TextBox,
+            "shape" => ToolKind::Shape { preset: preset.unwrap_or("rect").to_string() },
+            "pen" => ToolKind::Ink { mode: "pen".into(), color: Rgba::BLACK, width: 2.0 },
+            "highlighter" => ToolKind::Ink { mode: "highlighter".into(), color: Rgba::rgb(255, 230, 0), width: 10.0 },
+            "eraser" => ToolKind::Ink { mode: "eraser".into(), color: Rgba::BLACK, width: 2.0 },
+            other if deckcraft_geom::preset::info(other).is_some() || is_freeform_tool(other) => ToolKind::Shape { preset: other.to_string() },
+            _ => return None,
+        })
+    }
+}
+
 /// What a point hits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
@@ -375,6 +394,16 @@ fn set_warp_adj(sh: &mut Shape, name: &str, base: &[f64], index: usize, value: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_are_found_by_name() {
+        assert_eq!(ToolKind::named("arrow", None), Some(ToolKind::Select));
+        assert_eq!(ToolKind::named("shape", None), Some(ToolKind::Shape { preset: "rect".into() }));
+        assert_eq!(ToolKind::named("ellipse", None), Some(ToolKind::Shape { preset: "ellipse".into() }));
+        assert_eq!(ToolKind::named("scribble", None), Some(ToolKind::Shape { preset: "scribble".into() }));
+        assert!(matches!(ToolKind::named("highlighter", None), Some(ToolKind::Ink { mode, .. }) if mode == "highlighter"));
+        assert_eq!(ToolKind::named("lasso", None), None);
+    }
 
     #[test]
     fn resize_corner_and_flip() {

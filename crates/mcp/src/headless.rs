@@ -46,21 +46,6 @@ pub fn mods_from(p: &Value) -> Mods {
     Mods { shift: b("shift"), alt: b("alt"), cmd: b("cmd") || b("ctrl") }
 }
 
-/// A tool name (`select`, `textBox`, `shape`, `pen`, `highlighter`, `eraser`) to a [`ToolKind`].
-pub fn tool_kind(name: &str, preset: Option<&str>) -> Option<ToolKind> {
-    Some(match name {
-        "select" | "selection" | "arrow" => ToolKind::Select,
-        "textBox" | "text" | "textbox" => ToolKind::TextBox,
-        "shape" => ToolKind::Shape { preset: preset.unwrap_or("rect").to_string() },
-        "pen" => ToolKind::Ink { mode: "pen".into(), color: deckcraft_engine::model::Rgba::BLACK, width: 2.0 },
-        "highlighter" => ToolKind::Ink { mode: "highlighter".into(), color: deckcraft_engine::model::Rgba::rgb(255, 230, 0), width: 10.0 },
-        "eraser" => ToolKind::Ink { mode: "eraser".into(), color: deckcraft_engine::model::Rgba::BLACK, width: 2.0 },
-        other if deckcraft_engine::geom::preset::info(other).is_some() => ToolKind::Shape { preset: other.to_string() },
-        other if deckcraft_engine::tools::is_freeform_tool(other) => ToolKind::Shape { preset: other.to_string() },
-        _ => return None,
-    })
-}
-
 impl Headless {
     pub fn new() -> Self {
         Self { session: Session::new(), roots: None }
@@ -164,7 +149,7 @@ impl Headless {
             }
             "ui.tool.select" => {
                 let name = s(p, "tool").ok_or("missing `tool`")?;
-                let kind = tool_kind(name, s(p, "preset")).ok_or_else(|| format!("unknown tool `{name}`"))?;
+                let kind = ToolKind::named(name, s(p, "preset")).ok_or_else(|| format!("unknown tool `{name}`"))?;
                 self.session.set_tool(kind);
                 Ok(json!({"tool": name}))
             }
