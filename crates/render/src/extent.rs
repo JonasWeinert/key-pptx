@@ -50,8 +50,10 @@ pub(crate) fn spill(line: Option<&Line>, effects: Option<&Effects>, w: f64, h: f
     s.min(MAX_SPILL)
 }
 
-/// Slide-space box a top-level shape draws into, its spill included.
-fn shape_box(rctx: &Ctx, s: &Shape) -> Option<Rect> {
+/// Slide-space box a top-level shape draws into, its spill (outline, arrowheads, shadow, glow,
+/// reflection) included; `None` for a hidden shape or one with no finite box. Text spilling out of
+/// the box isn't counted (see [`slide_extent`]).
+pub fn shape_extent(rctx: &Ctx, s: &Shape) -> Option<Rect> {
     if s.hidden {
         return None;
     }
@@ -76,7 +78,7 @@ fn shape_box(rctx: &Ctx, s: &Shape) -> Option<Rect> {
 }
 
 fn union_boxes<'a>(rctx: &Ctx, shapes: impl IntoIterator<Item = &'a Shape>, into: Rect) -> Rect {
-    shapes.into_iter().filter_map(|s| shape_box(rctx, s)).filter(|r| r.is_finite()).fold(into, |a, r| a.union(r))
+    shapes.into_iter().filter_map(|s| shape_extent(rctx, s)).filter(|r| r.is_finite()).fold(into, |a, r| a.union(r))
 }
 
 fn slide_rect(pres: &Presentation) -> Rect {
@@ -277,6 +279,25 @@ mod tests {
             ),
             MAX_SPILL
         );
+    }
+
+    #[test]
+    fn a_shape_s_extent_is_its_turned_box_and_what_its_line_reaches() {
+        let mut p = deck_with(100.0, 100.0, 200.0, 50.0);
+        let ctx = Ctx::for_slide(&p, &p.slides[0]).unwrap();
+        let sh = p.slides[0].shapes.last().unwrap();
+        assert_eq!(shape_extent(&ctx, sh), Some(Rect::new(100.0, 100.0, 300.0, 150.0)));
+        let sh = std::sync::Arc::make_mut(&mut p.slides[0]).shapes.last_mut().unwrap();
+        sh.xfrm.as_mut().unwrap().rot = 90.0;
+        sh.line = Some(Line { fill: Some(deckcraft_model::Fill::Solid { color: black() }), width: Some(2.0), ..Default::default() });
+        let ctx = Ctx::for_slide(&p, &p.slides[0]).unwrap();
+        let r = shape_extent(&ctx, p.slides[0].shapes.last().unwrap()).unwrap();
+        // Turned a quarter: 50 wide and 200 tall about the same centre, grown by the outline.
+        assert!((r.width() - (50.0 + 14.0)).abs() < 1e-6 && (r.height() - (200.0 + 14.0)).abs() < 1e-6, "{r:?}");
+        let sh = std::sync::Arc::make_mut(&mut p.slides[0]).shapes.last_mut().unwrap();
+        sh.hidden = true;
+        let ctx = Ctx::for_slide(&p, &p.slides[0]).unwrap();
+        assert_eq!(shape_extent(&ctx, p.slides[0].shapes.last().unwrap()), None);
     }
 
     #[test]
