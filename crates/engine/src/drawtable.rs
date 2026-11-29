@@ -155,6 +155,27 @@ fn split_rows(t: &mut Table, y: f64, x0: f64, x1: f64) -> bool {
     changed
 }
 
+/// Split Cells: the cell at `(r, c)` (a merged one: its whole area) into `rows` × `cols` cells of
+/// equal size, by drawing the lines between them. Returns whether anything changed.
+pub fn split_cell(t: &mut Table, r: usize, c: usize, rows: usize, cols: usize) -> bool {
+    let Some(a) = anchors(t).into_iter().find(|x| r >= x.r && r < x.r + x.rs && c >= x.c && c < x.c + x.cs) else { return false };
+    let ys = edges(t.rows.iter().map(|r| r.height));
+    let xs = edges(t.cols.iter().copied());
+    let (Some(&top), Some(&bottom), Some(&left), Some(&right)) = (ys.get(a.r), ys.get(a.r + a.rs), xs.get(a.c), xs.get(a.c + a.cs)) else {
+        return false;
+    };
+    let mut changed = false;
+    for i in 1..cols.min(MAX_GRID) {
+        let x = left + (right - left) * i as f64 / cols as f64;
+        changed |= draw_line(t, (x, top), (x, bottom));
+    }
+    for i in 1..rows.min(MAX_GRID) {
+        let y = top + (bottom - top) * i as f64 / rows as f64;
+        changed |= draw_line(t, (left, y), (right, y));
+    }
+    changed
+}
+
 /// Erase the border nearest `p` (within `tol` points): the two cells it separates merge, when
 /// together they make a rectangle. Returns whether a border was erased.
 pub fn erase_at(t: &mut Table, p: (f64, f64), tol: f64) -> bool {
@@ -243,6 +264,22 @@ mod tests {
         assert!(!draw_line(&mut t, (f64::NAN, 1.0), (300.0, 1.0)));
         assert_eq!(t.width(), 300.0);
         assert_eq!(t.height(), 100.0);
+    }
+
+    #[test]
+    fn split_cells_divides_a_cell_or_a_merged_area_evenly() {
+        // One cell of a 2 × 2 table into 3 columns: the other row's cell spans them.
+        let mut t = Table::new(2, 2, 300.0, 50.0);
+        assert!(split_cell(&mut t, 0, 0, 1, 3));
+        assert_eq!(grid(&t), "oooo/M..o");
+        assert_eq!(t.cols, vec![50.0, 50.0, 50.0, 150.0]);
+        // A merged area into 2 × 2.
+        let mut t = Table::new(2, 2, 200.0, 50.0);
+        t.merge(0, 0, 1, 1);
+        assert!(split_cell(&mut t, 1, 1, 2, 2), "found from any cell it covers");
+        assert_eq!(grid(&t), "oo/oo");
+        assert!(!split_cell(&mut t, 0, 0, 1, 1), "1 × 1 changes nothing");
+        assert!(!split_cell(&mut t, 9, 0, 2, 2), "no such cell");
     }
 
     #[test]

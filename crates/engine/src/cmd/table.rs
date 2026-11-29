@@ -54,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Cells",
             ["Table Layout", "Merge"],
             None,
-            "{cell?: [r, c] (else the edited cell), id?} | {row?: index, col?: index, id?}",
+            "{cell?: [r, c] (else the edited cell), id?, rows?: n, cols?: n} | {row?: index, col?: index, id?, rows?, cols?} — rows × cols splits the cell (a merged one: its area) into that many equal cells; without them a merged cell unmerges and a plain one asks for them (the `splitCells` dialog)",
             has_selection,
             split
         ),
@@ -270,20 +270,7 @@ fn at(s: &Session, p: &Value, cmd: &str) -> Result<(usize, usize)> {
 }
 
 fn with_table(s: &mut Session, p: &Value, cmd: &str, f: impl Fn(&mut Table) -> Result<()>) -> Result<Value> {
-    let id = match id_param(p, "id", cmd)? {
-        Some(i) => i,
-        None => {
-            let st = s.doc()?;
-            st.selection
-                .text
-                .as_ref()
-                .filter(|t| t.cell.is_some())
-                .map(|t| t.shape)
-                .or(st.selection.cells.map(|c| c.0))
-                .or_else(|| st.selection.shapes.first().copied())
-                .ok_or_else(|| bad(cmd, "select a table"))?
-        }
-    };
+    let id = table_id(s, p, cmd)?;
     let r = edit_shapes(s, &json!({"id": id}), cmd, |sh| match &mut sh.kind {
         ShapeKind::Table(t) => {
             // Edits walk the grid: bound it first (a loaded table need not be normalized yet).
@@ -364,11 +351,56 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
-    let cell = match cell_param(p, "cell", "table.split")? {
+    const CMD: &str = "table.split";
+    let cell = match cell_param(p, "cell", CMD)? {
         Some(c) => c,
-        None => at(s, p, "table.split")?,
+        None => at(s, p, CMD)?,
     };
-    with_table(s, p, "table.split", move |t| if t.split(cell.0, cell.1) { Ok(()) } else { Err(bad("table.split", "that cell isn't merged")) })
+    let n = |k: &str| opt_usize_param(p, k, CMD).map(|v| v.map(|v| v.clamp(1, 20)));
+    let (rows, cols) = (n("rows")?, n("cols")?);
+    if rows.is_none() && cols.is_none() {
+        // A plain cell has nothing to unmerge: PowerPoint asks how many cells to make.
+        let merged = table_of(s, p, CMD)?.cell(cell.0, cell.1).is_some_and(|c| c.grid_span > 1 || c.row_span > 1);
+        if !merged {
+            s.ui_requests.push(crate::UiRequest::Dialog { id: "splitCells".into(), params: json!({"cell": [cell.0, cell.1], "rows": 1, "cols": 2}) });
+            return Ok(json!({"dialog": "splitCells"}));
+        }
+        return with_table(s, p, CMD, move |t| if t.split(cell.0, cell.1) { Ok(()) } else { Err(bad(CMD, "that cell isn't merged")) });
+    }
+    let (rows, cols) = (rows.unwrap_or(1), cols.unwrap_or(1));
+    with_table(s, p, CMD, move |t| {
+        if crate::drawtable::split_cell(t, cell.0, cell.1, rows, cols) {
+            Ok(())
+        } else {
+            Err(bad(CMD, "the cell is too small to split that many times"))
+        }
+    })
+}
+
+/// The table a table command acts on (`id`, else the edited or selected one).
+fn table_of<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<&'a Table> {
+    let id = table_id(s, p, cmd)?;
+    match s.doc()?.shape(id).map(|sh| &sh.kind) {
+        Some(ShapeKind::Table(t)) => Ok(t),
+        _ => Err(bad(cmd, "select a table")),
+    }
+}
+
+fn table_id(s: &Session, p: &Value, cmd: &str) -> Result<deckcraft_model::ShapeId> {
+    match id_param(p, "id", cmd)? {
+        Some(i) => Ok(i),
+        None => {
+            let st = s.doc()?;
+            st.selection
+                .text
+                .as_ref()
+                .filter(|t| t.cell.is_some())
+                .map(|t| t.shape)
+                .or(st.selection.cells.map(|c| c.0))
+                .or_else(|| st.selection.shapes.first().copied())
+                .ok_or_else(|| bad(cmd, "select a table"))
+        }
+    }
 }
 
 fn style(s: &mut Session, p: &Value) -> Result<Value> {

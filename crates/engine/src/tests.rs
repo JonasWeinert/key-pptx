@@ -6099,6 +6099,27 @@ fn table_row_col_commands_reject_an_invalid_index() {
     }
 }
 
+/// Split Cells on a plain cell asks how many cells to make, then makes them (one undo step); on a
+/// merged one without numbers it unmerges, as before.
+#[test]
+fn split_cells_asks_for_a_plain_cell_and_splits_it() {
+    let mut s = session();
+    let id = table_at(&mut s, &[100.0, 100.0], json!([["a", "b"], ["c", "d"]]));
+    s.ui_requests.clear();
+    let r = s.execute("table.split", &json!({"id": id.0, "cell": [0, 0]})).unwrap();
+    assert_eq!(r["dialog"], "splitCells");
+    assert!(matches!(&s.ui_requests[..], [crate::UiRequest::Dialog { id, .. }] if id == "splitCells"));
+    assert_eq!(table_of(&s, id).n_cols(), 2, "asking changes nothing");
+    s.execute("table.split", &json!({"id": id.0, "cell": [0, 0], "cols": 2, "rows": 2})).unwrap();
+    let t = table_of(&s, id);
+    assert_eq!((t.n_rows(), t.n_cols()), (3, 3), "{t:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((table_of(&s, id).n_rows(), table_of(&s, id).n_cols()), (2, 2));
+    s.execute("table.merge", &json!({"id": id.0, "from": [0, 0], "to": [0, 1]})).unwrap();
+    s.execute("table.split", &json!({"id": id.0, "cell": [0, 0]})).unwrap();
+    assert!(table_of(&s, id).cell(0, 0).is_some_and(|c| c.grid_span <= 1), "unmerged");
+}
+
 #[test]
 fn table_cell_commands_reject_an_invalid_cell_and_name_the_registered_command() {
     let mut s = session();
