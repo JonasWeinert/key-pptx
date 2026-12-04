@@ -2,7 +2,7 @@
 //! time a lookup needs them, native only), outline cache.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use kurbo::BezPath;
@@ -374,6 +374,14 @@ pub struct FontDb {
     /// The folders the system font scan reads (the platform's font folders for [`FontDb::global`]).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     font_dirs: Vec<std::path::PathBuf>,
+    /// Folders scanned on a background thread after the first scan ([`deferred_font_dirs`] for
+    /// [`FontDb::global`]): reading them may wait on the user (a macOS privacy prompt), and
+    /// nothing may wait for that. Their fonts join the catalog when the scan ends.
+    #[cfg(not(target_arch = "wasm32"))]
+    deferred: Deferred,
+    /// Advances when fonts become available after lookups may already have fallen back
+    /// without them (the deferred scan finished): see [`FontDb::generation`].
+    generation: AtomicU64,
     /// Set once the font folders have been scanned. Lookups by family name wait for the first
     /// scan, so what they find doesn't depend on what ran before them.
     #[cfg(not(target_arch = "wasm32"))]
@@ -591,6 +599,84 @@ fn font_file_ok(meta: &std::fs::Metadata) -> bool {
     meta.is_file() && meta.len() > 12 && meta.len() <= MAX_FONT_FILE
 }
 
+/// The font faces in `dirs` and the folders below them. Unreadable folders are skipped.
+#[cfg(not(target_arch = "wasm32"))]
+fn scan_dirs(dirs: &[std::path::PathBuf]) -> Vec<CatalogEntry> {
+    let mut found = Vec::new();
+    let mut stack: Vec<(std::path::PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0)).collect();
+    // Each folder once, however links lead back to it.
+    let mut visited = std::collections::HashSet::new();
+    let mut entries = 0usize;
+    while let Some((d, depth)) = stack.pop() {
+        if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            // A link to `/` or a vast tree mustn't turn start-up into a disk crawl.
+            entries += 1;
+            if entries > MAX_SCAN_ENTRIES {
+                log::warn!("font scan stopped after {MAX_SCAN_ENTRIES} entries");
+                stack.clear();
+                break;
+            }
+            let p = e.path();
+            // Follows links: what matters is what the entry leads to.
+            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            if meta.is_dir() {
+                if depth < MAX_SCAN_DEPTH {
+                    stack.push((p, depth + 1));
+                }
+                continue;
+            }
+            let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
+                continue;
+            }
+            // Only regular files: opening a FIFO named like a font blocks until something
+            // writes to it (start-up hung), and a device never ends.
+            if !font_file_ok(&meta) {
+                continue;
+            }
+            for (family, style) in file_face_names(&p) {
+                found.push(CatalogEntry { family, style, path: p.clone() });
+            }
+        }
+    }
+    found
+}
+
+/// Reads the deferred font folders (stood in for by tests).
+#[cfg(not(target_arch = "wasm32"))]
+type DirReader = Arc<dyn Fn(&[std::path::PathBuf]) -> Vec<CatalogEntry> + Send + Sync>;
+
+/// The deferred font folders ([`FontDb::with_deferred_font_dirs`]) and their background scan.
+#[cfg(not(target_arch = "wasm32"))]
+struct Deferred {
+    dirs: Vec<std::path::PathBuf>,
+    reader: DirReader,
+    shared: Arc<DeferredShared>,
+    /// What the last absorbed scan found, kept in the catalog across rescans.
+    found: Mutex<Vec<CatalogEntry>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Default for Deferred {
+    fn default() -> Self {
+        Deferred { dirs: Vec::new(), reader: Arc::new(|_: &[std::path::PathBuf]| Vec::new()), shared: Arc::default(), found: Mutex::default() }
+    }
+}
+
+/// Shared with the scanning thread.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct DeferredShared {
+    running: std::sync::atomic::AtomicBool,
+    /// Set when `pending` holds a finished scan's result.
+    ready: std::sync::atomic::AtomicBool,
+    pending: Mutex<Option<Vec<CatalogEntry>>>,
+}
+
 /// The platform's font folders (the system's and the user's), scanned by [`FontDb::global`].
 /// Empty on wasm.
 pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
@@ -603,8 +689,7 @@ pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
         dirs.extend(["/System/Library/Fonts", "/Library/Fonts"].map(Into::into));
         if let Some(h) = &home {
             dirs.push(h.join("Library/Fonts"));
-            // Fonts Microsoft Office downloads on demand (Aptos…), used where Office put them.
-            dirs.push(h.join("Library/Group Containers/UBF8T346G9.Office/FontCache/4/CloudFonts"));
+            // Office's cloud fonts are in `deferred_font_dirs`: reading them can prompt.
         }
         // Fonts Office installs inside its apps.
         for app in ["Microsoft PowerPoint", "Microsoft Word", "Microsoft Excel"] {
@@ -648,6 +733,20 @@ pub fn system_font_dirs() -> Vec<std::path::PathBuf> {
     }
     let mut seen = std::collections::HashSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
+    dirs
+}
+
+/// Font folders [`FontDb::global`] catalogs on a background thread, never waited for: on macOS
+/// the fonts Microsoft Office downloads on demand (Aptos…), used where Office put them. They sit
+/// in Office's group container, and reading another app's container makes recent macOS ask the
+/// user ("would like to access data from other apps"), blocking the read until they answer.
+pub fn deferred_font_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg!(target_os = "macos")
+        && let Some(h) = std::env::var_os("HOME").map(std::path::PathBuf::from)
+    {
+        dirs.push(h.join("Library/Group Containers/UBF8T346G9.Office/FontCache/4/CloudFonts"));
+    }
     dirs
 }
 
@@ -940,6 +1039,36 @@ impl FontDb {
     /// so they are the fallback for Japanese text after the requested and bundled fonts; empty
     /// without `CRAFT_FONTS_DIR`), whose system font scan reads `font_dirs`.
     pub fn with_font_dirs(font_dirs: Vec<std::path::PathBuf>) -> Self {
+        Self::with_deferred_font_dirs(font_dirs, Vec::new())
+    }
+
+    /// [`FontDb::with_font_dirs`], also cataloging `deferred_dirs` on a background thread once
+    /// the first scan of `font_dirs` is done. Lookups never wait for them: until their scan
+    /// ends, families only they hold resolve as missing (to their substitutes); afterwards they
+    /// resolve to themselves and [`FontDb::generation`] advances. A folder that can't be read is
+    /// skipped.
+    pub fn with_deferred_font_dirs(font_dirs: Vec<std::path::PathBuf>, deferred_dirs: Vec<std::path::PathBuf>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self::with_deferred_reader(font_dirs, deferred_dirs, Arc::new(|dirs: &[std::path::PathBuf]| scan_dirs(dirs)))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = deferred_dirs;
+            Self::build(font_dirs)
+        }
+    }
+
+    /// [`FontDb::with_deferred_font_dirs`] reading the deferred folders with `reader` (tests stand
+    /// in a reader that blocks, as reading a protected folder does while its prompt is up).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_deferred_reader(font_dirs: Vec<std::path::PathBuf>, deferred_dirs: Vec<std::path::PathBuf>, reader: DirReader) -> Self {
+        let mut db = Self::build(font_dirs);
+        db.deferred = Deferred { dirs: deferred_dirs, reader, ..Deferred::default() };
+        db
+    }
+
+    fn build(font_dirs: Vec<std::path::PathBuf>) -> Self {
         let mut faces = Vec::new();
         for data in bundled() {
             for (i, family, style, coords) in enumerate_faces(data) {
@@ -954,6 +1083,9 @@ impl FontDb {
             #[cfg(not(target_arch = "wasm32"))]
             catalog: RwLock::new(Vec::new()),
             font_dirs,
+            #[cfg(not(target_arch = "wasm32"))]
+            deferred: Deferred::default(),
+            generation: AtomicU64::new(0),
             #[cfg(not(target_arch = "wasm32"))]
             cataloged: std::sync::OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -992,7 +1124,17 @@ impl FontDb {
     /// [`FontDb::scan_in_background`]).
     pub fn global() -> &'static FontDb {
         static DB: std::sync::OnceLock<FontDb> = std::sync::OnceLock::new();
-        DB.get_or_init(|| FontDb::with_font_dirs(system_font_dirs()))
+        DB.get_or_init(|| FontDb::with_deferred_font_dirs(system_font_dirs(), deferred_font_dirs()))
+    }
+
+    /// A counter that advances whenever fonts become available that earlier lookups may have
+    /// fallen back without (the deferred font folders finished scanning, see
+    /// [`FontDb::with_deferred_font_dirs`]). Hosts that keep laid-out or drawn text re-lay it out
+    /// when it changes; text laid out afterwards uses the new fonts anyway.
+    pub fn generation(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.absorb_deferred();
+        self.generation.load(Ordering::Acquire)
     }
 
     pub(crate) fn read_faces(&self) -> std::sync::RwLockReadGuard<'_, Vec<Arc<FontFace>>> {
@@ -1008,6 +1150,8 @@ impl FontDb {
 
     /// Family names available (loaded plus cataloged system fonts), sorted and deduplicated.
     pub fn families(&self) -> Vec<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.absorb_deferred();
         let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).collect();
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(self.read_catalog().iter().map(|c| c.family.clone()));
@@ -1018,6 +1162,8 @@ impl FontDb {
 
     /// Style names available for `family` (Regular first, then by weight).
     pub fn styles(&self, family: &str) -> Vec<String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.absorb_deferred();
         let mut v: Vec<(bool, f32, String)> = self
             .read_faces()
             .iter()
@@ -1077,7 +1223,67 @@ impl FontDb {
     fn ensure_catalog(&self) {
         self.cataloged.get_or_init(|| {
             self.scan_font_dirs();
+            self.start_deferred_scan();
         });
+    }
+
+    /// Scan the deferred folders on a background thread unless that is under way. Its result
+    /// waits in `deferred.pending` for [`FontDb::absorb_deferred`]. If no thread can be spawned
+    /// the folders are skipped: nothing may wait on them.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_deferred_scan(&self) {
+        let d = &self.deferred;
+        if d.dirs.is_empty() || d.shared.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (dirs, reader, shared) = (d.dirs.clone(), d.reader.clone(), d.shared.clone());
+        let spawned = std::thread::Builder::new().name("font-scan-deferred".into()).spawn(move || {
+            // A reader that fails (or panics) finds nothing; the folders are skipped.
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reader(&dirs))).unwrap_or_default();
+            *shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(found);
+            shared.ready.store(true, Ordering::Release);
+            shared.running.store(false, Ordering::Release);
+        });
+        if spawned.is_err() {
+            log::debug!("deferred font scan not started");
+            d.shared.running.store(false, Ordering::Release);
+        }
+    }
+
+    /// Add what a finished deferred scan found to the catalog: families it holds load from it
+    /// when next looked up (also those a lookup already settled without), characters no font
+    /// covered are looked for again, and [`FontDb::generation`] advances. Cheap when no scan
+    /// finished. Callers hold none of the database's locks.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn absorb_deferred(&self) {
+        let shared = &self.deferred.shared;
+        if !shared.ready.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let Some(found) = shared.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return };
+        let families: std::collections::HashSet<String> = found.iter().map(|e| e.family.to_lowercase()).collect();
+        let changed = {
+            let mut kept = self.deferred.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut catalog = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let set =
+                |v: &[CatalogEntry]| v.iter().map(|e| (e.path.clone(), e.family.clone(), e.style.clone())).collect::<std::collections::HashSet<_>>();
+            let changed = set(&kept) != set(&found);
+            let old: std::collections::HashSet<std::path::PathBuf> = kept.iter().map(|e| e.path.clone()).collect();
+            catalog.retain(|e| !old.contains(&e.path));
+            catalog.extend(found.iter().cloned());
+            *kept = found;
+            changed
+        };
+        if !changed {
+            return;
+        }
+        {
+            let mut loaded = self.loaded_families.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            loaded.retain(|f| !families.contains(f));
+        }
+        self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).misses.clear();
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        log::debug!("added {} font faces from the deferred font folders", families.len());
     }
 
     /// Catalog the installed fonts on a background thread, so the first lookup by family name
@@ -1101,55 +1307,24 @@ impl FontDb {
         // The first scan, or a rescan once it is done (never both at once).
         let mut first = None;
         self.cataloged.get_or_init(|| first = Some(self.scan_font_dirs()));
-        first.unwrap_or_else(|| self.scan_font_dirs())
+        let n = first.unwrap_or_else(|| self.scan_font_dirs());
+        // The deferred folders are scanned again too, in the background as always.
+        self.start_deferred_scan();
+        n
     }
 
+    /// Catalog the font folders, keeping what the deferred folders last added. Returns the
+    /// number of faces found in the font folders.
     #[cfg(not(target_arch = "wasm32"))]
     fn scan_font_dirs(&self) -> usize {
-        let mut found = Vec::new();
-        let mut stack: Vec<(std::path::PathBuf, usize)> = self.font_dirs.iter().map(|d| (d.clone(), 0)).collect();
-        // Each folder once, however links lead back to it.
-        let mut visited = std::collections::HashSet::new();
-        let mut entries = 0usize;
-        while let Some((d, depth)) = stack.pop() {
-            if !visited.insert(std::fs::canonicalize(&d).unwrap_or_else(|_| d.clone())) {
-                continue;
-            }
-            let Ok(rd) = std::fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
-                // A link to `/` or a vast tree mustn't turn start-up into a disk crawl.
-                entries += 1;
-                if entries > MAX_SCAN_ENTRIES {
-                    log::warn!("font scan stopped after {MAX_SCAN_ENTRIES} entries");
-                    stack.clear();
-                    break;
-                }
-                let p = e.path();
-                // Follows links: what matters is what the entry leads to.
-                let Ok(meta) = std::fs::metadata(&p) else { continue };
-                if meta.is_dir() {
-                    if depth < MAX_SCAN_DEPTH {
-                        stack.push((p, depth + 1));
-                    }
-                    continue;
-                }
-                let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
-                if !matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "otc")) {
-                    continue;
-                }
-                // Only regular files: opening a FIFO named like a font blocks until something
-                // writes to it (start-up hung), and a device never ends.
-                if !font_file_ok(&meta) {
-                    continue;
-                }
-                for (family, style) in file_face_names(&p) {
-                    found.push(CatalogEntry { family, style, path: p.clone() });
-                }
-            }
-        }
+        let found = scan_dirs(&self.font_dirs);
         let n = found.len();
         log::debug!("cataloged {n} system font faces");
-        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+        // Under `deferred.found`, so a deferred scan finishing meanwhile isn't overwritten.
+        let kept = self.deferred.found.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut catalog = self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *catalog = found;
+        catalog.extend(kept.iter().cloned());
         n
     }
 
@@ -1225,6 +1400,7 @@ impl FontDb {
         // them rather than finding none and falling back to another family.
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.absorb_deferred();
             let mut loaded = self.loaded_families.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let key = family.to_lowercase();
             if !loaded.contains(&key) {
@@ -1237,6 +1413,8 @@ impl FontDb {
 
     /// Is `family` available (loaded, or installed on the system)?
     pub fn has_family(&self, family: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.absorb_deferred();
         if self.is_loaded(family) {
             return true;
         }
@@ -1394,6 +1572,7 @@ impl FontDb {
         if c.is_control() || c.is_whitespace() {
             return false;
         }
+        self.absorb_deferred();
         let seen = self.read_faces().len();
         {
             let sys = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1746,6 +1925,116 @@ mod font_dir_tests {
             [PathBuf::from("/usr/share/fonts"), home.join(".local/share/fonts"), home.join(".fonts"), "/nix/store/abc-fonts/share/fonts".into()]
         );
         assert!(fontconfig_dirs("<dir>/never closed", None, Some(home)).is_empty());
+    }
+
+    /// Office's cloud fonts folder is read in the background: on macOS reading it can wait on a
+    /// privacy prompt, and slides must draw meanwhile.
+    #[test]
+    fn office_cloud_fonts_are_not_in_the_folders_lookups_wait_for() {
+        assert!(!system_font_dirs().iter().any(|d| d.to_string_lossy().contains("Group Containers")));
+        if cfg!(target_os = "macos") && std::env::var_os("HOME").is_some() {
+            assert!(deferred_font_dirs().iter().any(|d| d.ends_with("UBF8T346G9.Office/FontCache/4/CloudFonts")));
+        }
+    }
+
+    /// A gate the test opens: a deferred-folder reader blocked on it is one stuck on a prompt.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[derive(Default)]
+    struct Gate(Mutex<bool>, std::sync::Condvar);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Gate {
+        fn wait(&self) {
+            let mut open = self.0.lock().unwrap();
+            while !*open {
+                open = self.1.wait(open).unwrap();
+            }
+        }
+        fn open(&self) {
+            *self.0.lock().unwrap() = true;
+            self.1.notify_all();
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn lookups_do_not_wait_for_deferred_folders_and_use_their_fonts_once_scanned() {
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let gate = Arc::new(Gate::default());
+        let reads = Arc::new(AtomicU32::new(0));
+        let (g, r) = (gate.clone(), reads.clone());
+        let reader: DirReader = Arc::new(move |dirs: &[PathBuf]| {
+            r.fetch_add(1, Ordering::SeqCst);
+            g.wait();
+            scan_dirs(dirs)
+        });
+        let db = Arc::new(FontDb::with_deferred_reader(Vec::new(), vec![fixtures], reader));
+        db.set_system_fallback(false);
+
+        // While the folder's read is blocked, lookups answer at once, without its fonts.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let looker = db.clone();
+        std::thread::spawn(move || {
+            let face = looker.face("DeckCraft Legacy Semibold", "Regular").family.clone();
+            let doc = looker.document_face("DeckCraft Legacy", "Regular").family.clone();
+            let _ = tx.send((face, doc, looker.has_family("DeckCraft Legacy"), looker.families(), looker.generation()));
+        });
+        let (face, doc, has, families, generation) =
+            rx.recv_timeout(std::time::Duration::from_secs(30)).expect("a lookup waited for the deferred font folder");
+        assert_ne!(face, "DeckCraft Legacy");
+        assert_ne!(doc, "DeckCraft Legacy", "drawn as missing meanwhile");
+        assert!(!has);
+        assert!(!families.iter().any(|f| f == "DeckCraft Legacy"));
+        assert_eq!(generation, 0);
+        wait_until("the deferred scan started", || reads.load(Ordering::SeqCst) == 1);
+
+        // Once the read finishes, the families it found resolve to themselves, also those a
+        // lookup already settled without, and the generation tells hosts to lay text out again.
+        gate.open();
+        wait_until("the deferred fonts were added", || db.has_family("DeckCraft Legacy Semibold"));
+        assert_eq!(db.generation(), 1);
+        let f = db.face("DeckCraft Legacy Semibold", "Regular");
+        assert_eq!((f.family.as_str(), f.style.as_str()), ("DeckCraft Legacy", "Semibold"));
+        assert_eq!(db.document_face("DeckCraft Legacy", "Regular").family, "DeckCraft Legacy");
+        assert!(db.families().iter().any(|f| f == "DeckCraft Legacy"));
+
+        // A rescan keeps them while the deferred folders are read again in the background.
+        db.load_system_fonts();
+        assert!(db.has_family("DeckCraft Legacy"));
+        wait_until("the rescan read the deferred folder", || reads.load(Ordering::SeqCst) == 2 && !db.deferred.shared.running.load(Ordering::SeqCst));
+        assert!(db.has_family("DeckCraft Legacy"));
+        assert_eq!(db.generation(), 1, "the same fonts again change nothing");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unreadable_deferred_folders_are_skipped() {
+        let missing = std::env::temp_dir().join(format!("deckcraft-no-such-fonts-{}", std::process::id()));
+        let db = FontDb::with_deferred_font_dirs(Vec::new(), vec![missing]);
+        db.set_system_fallback(false);
+        assert!(!db.has_family("DeckCraft Legacy"));
+        wait_until("the deferred scan ended", || !db.deferred.shared.running.load(Ordering::SeqCst));
+        assert_eq!(db.generation(), 0);
+        assert_eq!(db.face("DeckCraft Legacy", "Regular").family, FontDb::with_font_dirs(Vec::new()).face("DeckCraft Legacy", "Regular").family);
+
+        // A reader that fails outright is skipped too.
+        #[allow(clippy::panic)]
+        let reader: DirReader = Arc::new(|_: &[PathBuf]| panic!("unreadable"));
+        let db = FontDb::with_deferred_reader(Vec::new(), vec![PathBuf::from("/x")], reader);
+        db.set_system_fallback(false);
+        assert!(!db.has_family("DeckCraft Legacy"));
+        wait_until("the failed scan ended", || !db.deferred.shared.running.load(Ordering::SeqCst));
+        assert_eq!(db.generation(), 0);
+        assert_eq!(db.face("DeckCraft Legacy", "Regular").family, FontDb::with_font_dirs(Vec::new()).face("DeckCraft Legacy", "Regular").family);
     }
 
     #[test]
